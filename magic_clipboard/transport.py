@@ -9,7 +9,9 @@ import ipaddress
 import json
 import os
 import re
+import hashlib
 import shutil
+import ssl
 import socket
 import subprocess
 import tempfile
@@ -38,6 +40,8 @@ class Peer:
     is_self: bool = False
     # Whether this peer has already authenticated and may receive our bearer token.
     trusted: bool = True
+    tls: bool = False
+    cert_fingerprint: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -607,6 +611,32 @@ class PeerTransport:
         self.token = token
         self.timeout = timeout
 
+    def _verify_tls_fingerprint(self, peer: Peer) -> None:
+        if not (peer.tls and peer.cert_fingerprint):
+            return
+        host = peer.address
+        # Extract port from base_url
+        port = 443
+        try:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(peer.base_url)
+            if parsed.port:
+                port = parsed.port
+        except Exception:
+            pass
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((host, port), timeout=self.timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                cert_der = ssock.getpeercert(binary_form=True)
+        if not cert_der:
+            raise RuntimeError("no peer certificate")
+        fp = hashlib.sha256(cert_der).hexdigest()
+        if not hmac.compare_digest(fp, peer.cert_fingerprint):
+            raise RuntimeError("TLS certificate fingerprint mismatch")
+
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = {CLIP_HEADER: "1"}
         if self.token:
@@ -616,6 +646,7 @@ class PeerTransport:
         return headers
 
     def push_clip(self, peer: Peer, kind: str, mime: str, data: bytes, at_ms: int, origin: str) -> dict:
+        self._verify_tls_fingerprint(peer)
         query = urllib.parse.urlencode({"kind": kind, "at": str(at_ms)})
         url = f"{peer.base_url}/v1/clip?{query}"
         headers = {
@@ -631,17 +662,28 @@ class PeerTransport:
         view = memoryview(data)
         body = (view[i : i + CLIP_CHUNK_BYTES] for i in range(0, len(view), CLIP_CHUNK_BYTES))
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        ssl_ctx = None
+        if peer.tls:
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, timeout=self.timeout, context=ssl_ctx) as resp:
             raw = resp.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
 
     def fetch_latest(self, peer: Peer) -> Optional[dict]:
+        self._verify_tls_fingerprint(peer)
         url = f"{peer.base_url}/v1/clip/latest"
         headers = {CLIP_HEADER: "1"}
         if self.token and getattr(peer, "trusted", True):
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, method="GET", headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        ssl_ctx = None
+        if getattr(peer, "tls", False):
+            ssl_ctx = ssl.create_default_context()
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_NONE
+        with urllib.request.urlopen(req, timeout=self.timeout, context=ssl_ctx) as resp:
             if resp.status == 204:
                 return None
             if resp.status != 200:

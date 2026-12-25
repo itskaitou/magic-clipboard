@@ -16,7 +16,7 @@ from typing import List, Optional, Sequence
 
 from . import __version__
 from .backends import detect_backend, detect_image_mime
-from .config import Config, load_config, save_token, update_config_json
+from .config import Config, ensure_tls_cert, load_config, save_token, update_config_json
 from .lan import LanDiscovery, detect_lan_ipv4, merge_peers_tailscale_first, scan_lan_peers
 from .pairing import PairingManager
 from .server import MagicClipboardHTTPServer, WatcherLoop
@@ -176,6 +176,7 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
     pairing = PairingManager(
         ensure_token=ensure_daemon_token,
         device_name=current_name,
+        cert_fingerprint=(lambda: ensure_tls_cert(cfg.config_dir)[2]) if cfg.tls else None,
         on_peer_joined=on_peer_joined,
         log=_log,
     )
@@ -186,6 +187,8 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
             http_port=cfg.port,
             capabilities=lambda: ["clip", "pair"],
             is_pairing_active=pairing.is_active,
+            tls=cfg.tls,
+            fingerprint=(ensure_tls_cert(cfg.config_dir)[2] if cfg.tls else None),
             discovery_port=cfg.discovery_port,
             log=_log,
         )
@@ -250,6 +253,19 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         pairing=pairing,
         log=_log,
     )
+
+    if cfg.tls:
+        try:
+            cert_path, key_path, _fp = ensure_tls_cert(cfg.config_dir)
+            import ssl
+
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(str(cert_path), str(key_path))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            _log(f"TLS enabled (cert={cert_path})")
+        except Exception as exc:
+            _log(f"TLS disabled: {exc}")
+            cfg.tls = False
 
     if lan_disc is not None:
         lan_disc.start()
@@ -401,6 +417,16 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
         return 1
 
     tok_path = save_token(cfg.config_dir, str(payload["token"]))
+    fp = payload.get("fingerprint")
+    if fp and target_url.startswith("http://"):
+        target_url = target_url.replace("http://", "https://", 1)
+    if fp:
+        try:
+            (cfg.config_dir / "fingerprints.json").write_text(
+                json.dumps({target_url: fp}, indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
     peers = list(cfg.peers)
     if target_url not in peers:
         peers.append(target_url)
@@ -519,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-lan-discovery", action="store_true", help="Disable UDP shared Wi-Fi auto-discovery")
     p_serve.add_argument("--skip-passwords", action="store_true", help="Skip items tagged by password managers")
     p_serve.add_argument("--allow-passwords", action="store_true", help="Allow items tagged by password managers")
+    p_serve.add_argument("--tls", action="store_true", help="Enable TLS (self-signed cert) for LAN mode")
 
     p_status = sub.add_parser("status", help="Show local or remote daemon status")
     p_status.add_argument("--target", help="Optional peer URL/IP (default: local daemon)")
@@ -587,6 +614,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cfg.skip_passwords = True
         elif args.allow_passwords:
             cfg.skip_passwords = False
+        if getattr(args, "tls", False):
+            cfg.tls = True
         return cmd_serve(cfg, no_watch=args.no_watch, mode=args.mode)
 
     if args.command == "status":

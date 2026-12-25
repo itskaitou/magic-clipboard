@@ -63,10 +63,13 @@ class DiscoveredLanPeer:
     pairing_active: bool
     capabilities: List[str]
     last_seen: float
+    tls: bool = False
+    fingerprint: Optional[str] = None
 
     @property
     def base_url(self) -> str:
-        return f"http://{self.address}:{self.port}"
+        scheme = "https" if self.tls else "http"
+        return f"{scheme}://{self.address}:{self.port}"
 
     def to_peer(self) -> Peer:
         return Peer(
@@ -76,6 +79,8 @@ class DiscoveredLanPeer:
             os=self.os,
             is_self=False,
             trusted=False,
+            tls=self.tls,
+            cert_fingerprint=self.fingerprint,
         )
 
 
@@ -87,6 +92,8 @@ def encode_beacon(
     os_name: str,
     capabilities: List[str],
     pairing_active: bool = False,
+    tls: bool = False,
+    fingerprint: Optional[str] = None,
 ) -> bytes:
     payload = {
         "proto": PROTOCOL_TAG,
@@ -96,7 +103,10 @@ def encode_beacon(
         "os": os_name,
         "caps": list(capabilities),
         "pair": bool(pairing_active),
+        "tls": bool(tls),
     }
+    if fingerprint:
+        payload["fp"] = fingerprint
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
@@ -115,6 +125,9 @@ def decode_beacon(raw: bytes, sender_ip: str, now: float) -> Optional[Discovered
     if not node_id or not name or not isinstance(port, int) or not (1 <= port <= 65535):
         return None
     caps = obj.get("caps") if isinstance(obj.get("caps"), list) else []
+    fp = obj.get("fp")
+    if not isinstance(fp, str):
+        fp = None
     return DiscoveredLanPeer(
         node_id=node_id[:64],
         name=name[:64],
@@ -124,6 +137,8 @@ def decode_beacon(raw: bytes, sender_ip: str, now: float) -> Optional[Discovered
         pairing_active=bool(obj.get("pair")),
         capabilities=[str(c)[:24] for c in caps[:12]],
         last_seen=now,
+        tls=bool(obj.get("tls")),
+        fingerprint=fp,
     )
 
 
@@ -167,6 +182,8 @@ class LanDiscovery:
         http_port: int,
         capabilities: Callable[[], List[str]] = lambda: ["clip", "pair"],
         is_pairing_active: Callable[[], bool] = lambda: False,
+        tls: bool = False,
+        fingerprint: Optional[str] = None,
         group: str = DEFAULT_DISCOVERY_GROUP,
         discovery_port: int = DEFAULT_DISCOVERY_PORT,
         beacon_interval: float = DEFAULT_BEACON_INTERVAL,
@@ -179,6 +196,8 @@ class LanDiscovery:
         self._http_port = http_port
         self._capabilities = capabilities
         self._is_pairing_active = is_pairing_active
+        self._tls = tls
+        self._fingerprint = fingerprint
         self._group = group
         self._discovery_port = discovery_port
         self._beacon_interval = beacon_interval
@@ -227,6 +246,8 @@ class LanDiscovery:
             os_name=self._os_name,
             capabilities=self._capabilities(),
             pairing_active=self._is_pairing_active(),
+            tls=self._tls,
+            fingerprint=self._fingerprint,
         )
 
     def _open_sockets(self) -> None:
