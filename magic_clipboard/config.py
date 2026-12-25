@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import os
+import subprocess
 import secrets
 import socket
 import stat
@@ -68,6 +70,8 @@ class Config:
     # Shared Wi-Fi / LAN discovery settings
     lan_discovery: bool = True
     discovery_port: int = 8489
+    # Optional TLS for LAN mode (auto-generates a self-signed cert)
+    tls: bool = False
     # None = auto (allow over encrypted Tailscale, skip over plain-HTTP Wi-Fi)
     skip_passwords: Optional[bool] = None
 
@@ -87,6 +91,18 @@ class Config:
     @property
     def pause_path(self) -> Path:
         return self.config_dir / "paused"
+
+    @property
+    def cert_path(self) -> Path:
+        return self.config_dir / "server.crt"
+
+    @property
+    def key_path(self) -> Path:
+        return self.config_dir / "server.key"
+
+    @property
+    def fingerprint_path(self) -> Path:
+        return self.config_dir / "server.fingerprint"
 
     @property
     def hold_path(self) -> Path:
@@ -236,6 +252,15 @@ def load_config(config_dir: Optional[Path] = None) -> Config:
 
 def save_token(config_dir: Path, token: str) -> Path:
     """Persist a bearer token with strict 0600 permissions."""
+    # Refuse to write through a symlinked or foreign-owned config directory.
+    if config_dir.exists():
+        if config_dir.is_symlink():
+            raise ValueError("config directory must not be a symlink")
+        try:
+            if os.stat(config_dir).st_uid != os.getuid():
+                raise ValueError("config directory must be owned by the current user")
+        except OSError:
+            pass
     config_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(config_dir, 0o700)
@@ -270,3 +295,36 @@ def update_config_json(config_dir: Path, updates: dict) -> Path:
     existing.update(updates)
     path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     return path
+def ensure_tls_cert(config_dir: Path) -> tuple[Path, Path, str]:
+    """Generate a self-signed cert if missing; return (cert, key, sha256 fingerprint)."""
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = config_dir / "server.crt"
+    key_path = config_dir / "server.key"
+    fp_path = config_dir / "server.fingerprint"
+    if cert_path.exists() and key_path.exists() and fp_path.exists():
+        return cert_path, key_path, fp_path.read_text(encoding="utf-8").strip()
+    # Generate with openssl
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key_path), "-out", str(cert_path),
+            "-days", "3650", "-subj", "/CN=magic-clipboard",
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    # Fingerprint (SHA-256 of DER)
+    out = subprocess.run(
+        ["openssl", "x509", "-in", str(cert_path), "-outform", "DER"],
+        check=True, capture_output=True,
+    )
+    fp = hashlib.sha256(out.stdout).hexdigest()
+    fp_path.write_text(fp + "\n", encoding="utf-8")
+    try:
+        os.chmod(fp_path, 0o600)
+    except OSError:
+        pass
+    return cert_path, key_path, fp
