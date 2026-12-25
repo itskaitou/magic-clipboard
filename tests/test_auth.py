@@ -180,8 +180,9 @@ class TestBearerTokenAuth(unittest.TestCase):
             cfg = Config(config_dir=Path(tmp))
             tok1 = cfg.ensure_token()
             self.assertGreaterEqual(len(tok1), 32)
-            mode = stat.S_IMODE(os.stat(cfg.token_path).st_mode)
-            self.assertEqual(mode, 0o600)
+            if os.name == "posix":
+                mode = stat.S_IMODE(os.stat(cfg.token_path).st_mode)
+                self.assertEqual(mode, 0o600)
             self.assertEqual(cfg.ensure_token(), tok1)
 
             tok2 = cfg.ensure_token(rotate=True)
