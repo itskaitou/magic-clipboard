@@ -577,6 +577,8 @@ class RequestAuthenticator:
                 (v.strip() for k, v in headers.items() if k.lower() == "x-clip-device"),
                 None,
             )
+            if claimed and not (len(claimed) <= 64 and re.fullmatch(r"[A-Za-z0-9 ._-]+", claimed)):
+                claimed = None
             return AuthResult(True, "bearer token verified", device_name=claimed or client_ip, via="token")
 
         if is_loopback(client_ip) or (self.server_bind_ip and client_ip == self.server_bind_ip):

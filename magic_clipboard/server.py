@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import errno
 import json
+import re
 import sys
 import threading
 import time
@@ -54,7 +55,9 @@ def _parse_incoming_payload(
                 raise ValueError("'at' must be unix milliseconds") from exc
 
         if isinstance(obj.get("from"), str) and obj["from"].strip():
-            claimed_origin = obj["from"].strip()
+            candidate = obj["from"].strip()
+            if len(candidate) <= 64 and re.fullmatch(r"[A-Za-z0-9 ._-]+", candidate):
+                claimed_origin = candidate
 
         kind = (obj.get("kind") or "").strip().lower()
         if not kind:
