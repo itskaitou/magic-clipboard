@@ -75,6 +75,7 @@ class DiscoveredLanPeer:
             address=self.address,
             os=self.os,
             is_self=False,
+            trusted=False,
         )
 
 

@@ -236,6 +236,15 @@ def load_config(config_dir: Optional[Path] = None) -> Config:
 
 def save_token(config_dir: Path, token: str) -> Path:
     """Persist a bearer token with strict 0600 permissions."""
+    # Refuse to write through a symlinked or foreign-owned config directory.
+    if config_dir.exists():
+        if config_dir.is_symlink():
+            raise ValueError("config directory must not be a symlink")
+        try:
+            if os.stat(config_dir).st_uid != os.getuid():
+                raise ValueError("config directory must be owned by the current user")
+        except OSError:
+            pass
     config_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(config_dir, 0o700)

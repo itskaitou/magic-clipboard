@@ -36,6 +36,8 @@ class Peer:
     address: str
     os: str = "unknown"
     is_self: bool = False
+    # Whether this peer has already authenticated and may receive our bearer token.
+    trusted: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -571,6 +573,8 @@ class RequestAuthenticator:
                 (v.strip() for k, v in headers.items() if k.lower() == "x-clip-device"),
                 None,
             )
+            if claimed and not (len(claimed) <= 64 and re.fullmatch(r"[A-Za-z0-9 ._-]+", claimed)):
+                claimed = None
             return AuthResult(True, "bearer token verified", device_name=claimed or client_ip, via="token")
 
         if is_loopback(client_ip) or (self.server_bind_ip and client_ip == self.server_bind_ip):
@@ -616,12 +620,13 @@ class PeerTransport:
     def push_clip(self, peer: Peer, kind: str, mime: str, data: bytes, at_ms: int, origin: str) -> dict:
         query = urllib.parse.urlencode({"kind": kind, "at": str(at_ms)})
         url = f"{peer.base_url}/v1/clip?{query}"
-        headers = self._headers(
-            {
-                "Content-Type": mime,
-                "X-Clip-Device": origin,
-            }
-        )
+        headers = {
+            CLIP_HEADER: "1",
+            "Content-Type": mime,
+            "X-Clip-Device": origin,
+        }
+        if self.token and getattr(peer, "trusted", True):
+            headers["Authorization"] = f"Bearer {self.token}"
         # A socket timeout covers one whole sendall(), so a body sent in one piece must finish within
         # it however large it is. Sent in chunks, the timeout means "no progress" instead.
         headers["Content-Length"] = str(len(data))
@@ -634,7 +639,10 @@ class PeerTransport:
 
     def fetch_latest(self, peer: Peer) -> Optional[dict]:
         url = f"{peer.base_url}/v1/clip/latest"
-        req = urllib.request.Request(url, method="GET", headers=self._headers())
+        headers = {CLIP_HEADER: "1"}
+        if self.token and getattr(peer, "trusted", True):
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, method="GET", headers=headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             if resp.status == 204:
                 return None
