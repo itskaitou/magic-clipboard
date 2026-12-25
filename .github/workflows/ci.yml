@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit and loopback E2E test suite
+        run: python -W default -m unittest discover -s tests -v
+
+      - name: Verify CLI entrypoint
+        run: |
+          python -c "import subprocess, sys; [subprocess.run([sys.executable, '-m', 'magic_clipboard', *args], stdout=subprocess.DEVNULL, check=True) for args in (['--version'], ['serve', '--help'], ['pair', '--help'], ['join', '--help'])]"
+
+      - name: Shell script syntax check (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/install.sh
+          bash -n android/termux-sync.sh
+
+      - name: Real Linux X11 clipboard smoke test (Xvfb + xclip + xsel)
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xclip xsel
+          xvfb-run -a python - <<'PY'
+          import base64, subprocess, time
+          from magic_clipboard.backends import ClipboardSnapshot, X11Backend
+
+          png = base64.b64decode(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+          )
+
+          # xclip: text + lossless PNG + password manager skip + file URI skip
+          bx = X11Backend(tool="xclip")
+          t0 = time.monotonic()
+          bx.write(ClipboardSnapshot("text", "text/plain; charset=utf-8", "ci xclip utf8 🚀".encode("utf-8")))
+          assert time.monotonic() - t0 < 2.0
+          snap, reason = bx.read(1024 * 1024)
+          assert reason is None and snap is not None and snap.data == "ci xclip utf8 🚀".encode("utf-8")
+
+          bx.write(ClipboardSnapshot("image", "image/png", png))
+          snap2, reason2 = bx.read(1024 * 1024)
+          assert reason2 is None and snap2 is not None and snap2.kind == "image" and snap2.data == png
+
+          subprocess.run(
+              ["xclip", "-i", "-selection", "clipboard", "-t", "x-kde-passwordManagerHint"],
+              input=b"secret",
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+              check=True,
+          )
+          snap3, reason3 = bx.read(1024 * 1024)
+          assert snap3 is None and reason3 and "password manager" in reason3
+
+          subprocess.run(
+              ["xclip", "-i", "-selection", "clipboard", "-t", "text/uri-list"],
+              input=b"file:///tmp/demo.txt\r\n",
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+              check=True,
+          )
+          snap4, reason4 = bx.read(1024 * 1024)
+          assert snap4 is None and reason4 and "file URI" in reason4
+
+          # xsel: text roundtrip
+          bs = X11Backend(tool="xsel")
+          bs.write(ClipboardSnapshot("text", "text/plain; charset=utf-8", b"ci xsel text"))
+          snap5, reason5 = bs.read(1024 * 1024)
+          assert reason5 is None and snap5 is not None and snap5.data == b"ci xsel text"
+          print("CI_LINUX_X11_SMOKE=PASS")
+          PY
+
+      - name: Real macOS AppKit / NSPasteboard smoke test
+        if: runner.os == 'macOS' && matrix.python-version == '3.12'
+        run: |
+          python - <<'PY'
+          import base64, os, subprocess
+          from magic_clipboard.backends import ClipboardSnapshot, MacOSBackend, PNG_MAGIC
+
+          png = base64.b64decode(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+          )
+
+          # Isolated named pasteboard: text, lossless PNG, TIFF->PNG fallback, ConcealedType skip
+          pb_name = f"magic-clipboard-ci-{os.getpid()}"
+          b = MacOSBackend(pasteboard_name=pb_name)
+          try:
+              b.write(ClipboardSnapshot("text", "text/plain; charset=utf-8", "ci macos utf8 🍎".encode("utf-8")))
+              snap, reason = b.read(1024 * 1024)
+              assert reason is None and snap is not None and snap.data == "ci macos utf8 🍎".encode("utf-8")
+
+              b.write(ClipboardSnapshot("image", "image/png", png))
+              snap2, reason2 = b.read(1024 * 1024)
+              assert reason2 is None and snap2 is not None and snap2.kind == "image" and snap2.data == png
+
+              tiff_jxa = """
+              ObjC.import('AppKit');
+              ObjC.import('Foundation');
+              function run(argv) {
+                var raw = $.NSData.alloc.initWithBase64EncodedStringOptions($(argv[1]), 0);
+                var rep = $.NSBitmapImageRep.imageRepWithData(raw);
+                var pb = $.NSPasteboard.pasteboardWithName($(argv[0]));
+                pb.clearContents;
+                pb.setDataForType(rep.TIFFRepresentation, $.NSPasteboardTypeTIFF);
+                return 'ok';
+              }
+              """
+              subprocess.run(
+                  ["osascript", "-l", "JavaScript", "-e", tiff_jxa, pb_name, base64.b64encode(png).decode("ascii")],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              snap3, reason3 = b.read(1024 * 1024)
+              assert reason3 is None and snap3 is not None and snap3.kind == "image" and snap3.data.startswith(PNG_MAGIC)
+
+              conceal_jxa = """
+              ObjC.import('AppKit');
+              ObjC.import('Foundation');
+              function run(argv) {
+                var pb = $.NSPasteboard.pasteboardWithName($(argv[0]));
+                pb.clearContents;
+                pb.declareTypesOwner($([$.NSPasteboardTypeString, $('org.nspasteboard.ConcealedType')]), $());
+                pb.setStringForType($('ci-secret'), $.NSPasteboardTypeString);
+                return 'ok';
+              }
+              """
+              subprocess.run(
+                  ["osascript", "-l", "JavaScript", "-e", conceal_jxa, pb_name],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              snap4, reason4 = b.read(1024 * 1024)
+              assert snap4 is None and reason4 and "ConcealedType" in reason4
+
+              # General pasteboard pbcopy/pbpaste roundtrip on ephemeral CI runner
+              bg = MacOSBackend()
+              bg.write(ClipboardSnapshot("text", "text/plain; charset=utf-8", b"ci general pbcopy"))
+              snap5, reason5 = bg.read(1024 * 1024)
+              assert reason5 is None and snap5 is not None and snap5.data == b"ci general pbcopy"
+              print("CI_MACOS_APPKIT_SMOKE=PASS")
+          finally:
+              rel = "ObjC.import('AppKit'); function run(a){ $.NSPasteboard.pasteboardWithName($(a[0])).releaseGlobally; }"
+              subprocess.run(["osascript", "-l", "JavaScript", "-e", rel, pb_name], stdout=subprocess.DEVNULL)
+          PY
+
+      - name: Real Windows PowerShell / .NET clipboard smoke test
+        if: runner.os == 'Windows' && matrix.python-version == '3.12'
+        shell: pwsh
+        run: |
+          python -c @"
+          import base64
+          from magic_clipboard.backends import ClipboardSnapshot, PNG_MAGIC, WindowsBackend
+
+          png = base64.b64decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC'
+          )
+          b = WindowsBackend()
+          b.write(ClipboardSnapshot('text', 'text/plain; charset=utf-8', 'ci windows utf8'.encode('utf-8')))
+          snap, reason = b.read(1024 * 1024)
+          assert reason is None and snap is not None and snap.data == b'ci windows utf8', (snap, reason)
+
+          b.write(ClipboardSnapshot('image', 'image/png', png))
+          snap2, reason2 = b.read(1024 * 1024)
+          assert reason2 is None and snap2 is not None and snap2.kind == 'image' and snap2.data.startswith(PNG_MAGIC), (snap2, reason2)
+          print('CI_WINDOWS_CLIPBOARD_SMOKE=PASS')
+          "@

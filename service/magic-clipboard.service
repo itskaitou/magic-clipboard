@@ -1,0 +1,14 @@
+[Unit]
+Description=The Magic Clipboard — universal clipboard mesh daemon
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/magic-clipboard serve
+Restart=on-failure
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

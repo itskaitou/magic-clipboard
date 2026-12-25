@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magic-clipboard"
+version = "0.1.0"
+description = "Universal clipboard for every device — macOS, Linux, Windows, Android, and iOS. Zero cloud, zero external dependencies."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Kaito (@itskaitou)"}]
+requires-python = ">=3.9"
+keywords = ["clipboard", "universal-clipboard", "tailscale", "wayland", "macos", "windows", "android", "ios"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
+
+[project.scripts]
+magic-clipboard = "magic_clipboard.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/itskaitou/magic-clipboard"
+Repository = "https://github.com/itskaitou/magic-clipboard"
+Issues = "https://github.com/itskaitou/magic-clipboard/issues"
+
+[tool.setuptools.packages.find]
+include = ["magic_clipboard*"]
