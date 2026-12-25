@@ -52,6 +52,7 @@ class PairingManager:
         *,
         ensure_token: Callable[[], str],
         device_name: Callable[[], str],
+        cert_fingerprint: Optional[Callable[[], Optional[str]]] = None,
         on_peer_joined: Optional[Callable[[str, str, int], None]] = None,
         ttl_seconds: float = DEFAULT_PAIR_TTL,
         max_failures: int = MAX_FAILED_ATTEMPTS,
@@ -61,6 +62,7 @@ class PairingManager:
     ) -> None:
         self._ensure_token = ensure_token
         self._device_name = device_name
+        self._cert_fingerprint = cert_fingerprint
         self._on_peer_joined = on_peer_joined
         self._ttl_seconds = ttl_seconds
         self._max_failures = max_failures
@@ -168,5 +170,6 @@ class PairingManager:
                 "status": "paired",
                 "token": token,
                 "device": self._device_name(),
+                "fingerprint": (self._cert_fingerprint() if self._cert_fingerprint else None),
             },
         )
