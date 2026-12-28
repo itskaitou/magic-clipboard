@@ -6,6 +6,7 @@ import base64
 import errno
 import json
 import re
+import ssl
 import sys
 import threading
 import time
@@ -129,6 +130,7 @@ class MagicClipboardHTTPServer(ThreadingHTTPServer):
         is_paused: Callable[[], bool],
         *,
         pairing: Optional[PairingManager] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
         log: Callable[[str], None] = lambda _msg: None,
     ) -> None:
         self.engine = engine
@@ -137,8 +139,33 @@ class MagicClipboardHTTPServer(ThreadingHTTPServer):
         self.list_devices = list_devices
         self.is_paused = is_paused
         self.pairing = pairing
+        self.ssl_context = ssl_context
         self.log = log
         super().__init__(server_address, MagicClipboardHandler)
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        if self.ssl_context is None:
+            super().process_request_thread(request, client_address)
+            return
+        # Perform the TLS handshake per connection in the worker thread so a plain-HTTP
+        # probe or failed handshake only closes that client connection and never stops the server.
+        conn = request
+        try:
+            request.settimeout(10.0)  # type: ignore[attr-defined]
+            conn = self.ssl_context.wrap_socket(request, server_side=True)
+            conn.settimeout(None)
+        except (ssl.SSLError, OSError, ValueError):
+            try:
+                request.close()  # type: ignore[attr-defined]
+            except OSError:
+                pass
+            return
+        try:
+            self.finish_request(conn, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
 
     def handle_error(self, request: object, client_address: object) -> None:
         exc = sys.exc_info()[1]

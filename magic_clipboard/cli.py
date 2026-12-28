@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
+import http.client
 import json
 import signal
+import ssl
 import sys
 import threading
 import time
@@ -12,11 +16,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .backends import detect_backend, detect_image_mime
-from .config import Config, ensure_tls_cert, load_config, save_token, update_config_json
+from .config import (
+    Config,
+    ensure_tls_cert,
+    load_config,
+    load_peer_fingerprints,
+    normalize_fingerprint,
+    read_cert_fingerprint,
+    save_peer_fingerprint,
+    save_token,
+    update_config_json,
+)
 from .lan import LanDiscovery, detect_lan_ipv4, merge_peers_tailscale_first, scan_lan_peers
 from .pairing import PairingManager
 from .server import MagicClipboardHTTPServer, WatcherLoop
@@ -28,6 +42,7 @@ from .transport import (
     RequestAuthenticator,
     TailscaleIdentity,
     normalize_peer_url,
+    pinned_urlopen,
     push_taildrop_clip,
     tailscale_ipv4,
 )
@@ -39,22 +54,58 @@ def _log(msg: str) -> None:
 
 
 def _resolve_local_url(cfg: Config) -> str:
+    scheme = "https" if cfg.tls else "http"
     if cfg.bind and cfg.bind not in ("0.0.0.0", "::"):
         host = f"[{cfg.bind}]" if ":" in cfg.bind else cfg.bind
-        return f"http://{host}:{cfg.port}"
+        return f"{scheme}://{host}:{cfg.port}"
     if cfg.auth_mode in ("tailscale", "both"):
         ts_ip = tailscale_ipv4()
         if ts_ip:
-            return f"http://{ts_ip}:{cfg.port}"
-    return f"http://127.0.0.1:{cfg.port}"
+            return f"{scheme}://{ts_ip}:{cfg.port}"
+    return f"{scheme}://127.0.0.1:{cfg.port}"
 
 
-def _build_static_peers(raw_peers: Sequence[str], default_port: int) -> List[Peer]:
+def _build_static_peers(
+    raw_peers: Sequence[str],
+    default_port: int,
+    fingerprints: Optional[Dict[str, str]] = None,
+) -> List[Peer]:
     peers: List[Peer] = []
+    pins = fingerprints or {}
     for raw in raw_peers:
         base_url, host = normalize_peer_url(raw, default_port)
-        peers.append(Peer(name=host, base_url=base_url, address=host, os="unknown", is_self=False))
+        is_tls = base_url.startswith("https://")
+        peers.append(
+            Peer(
+                name=host,
+                base_url=base_url,
+                address=host,
+                os="unknown",
+                is_self=False,
+                tls=is_tls,
+                cert_fingerprint=pins.get(base_url) if is_tls else None,
+            )
+        )
     return peers
+
+
+def _fingerprint_for_url(cfg: Config, base_url: str, *, local: bool) -> Optional[str]:
+    """Resolve a pinned fingerprint from persisted pairing data or this host's own TLS cert."""
+    if local and cfg.tls:
+        try:
+            return read_cert_fingerprint(cfg.cert_path)
+        except Exception:
+            return None
+    pins = load_peer_fingerprints(cfg.config_dir)
+    if base_url in pins:
+        return pins[base_url]
+    if cfg.tls:
+        try:
+            if base_url == _resolve_local_url(cfg):
+                return read_cert_fingerprint(cfg.cert_path)
+        except Exception:
+            return None
+    return None
 
 
 def _api_request(
@@ -67,10 +118,14 @@ def _api_request(
     target: Optional[str] = None,
     timeout: float = 10.0,
 ) -> tuple[int, dict[str, str], bytes]:
+    local = target is None
     if target:
         base_url, _ = normalize_peer_url(target, cfg.port)
     else:
         base_url = _resolve_local_url(cfg)
+    fingerprint: Optional[str] = None
+    if base_url.startswith("https://"):
+        fingerprint = _fingerprint_for_url(cfg, base_url, local=local)
     url = f"{base_url}{path}"
     headers = {CLIP_HEADER: "1"}
     tok = cfg.load_token()
@@ -80,7 +135,7 @@ def _api_request(
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with pinned_urlopen(req, timeout=timeout, fingerprint=fingerprint) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
     except urllib.error.HTTPError as err:
         try:
@@ -142,7 +197,23 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         token = cfg.ensure_token()
         _log(f"created bearer token at {cfg.token_path} (mode 0600)")
 
-    dynamic_peers: List[Peer] = _build_static_peers(cfg.peers, cfg.port)
+    tls_fingerprint: Optional[str] = None
+    ssl_context: Optional[ssl.SSLContext] = None
+    if cfg.tls:
+        try:
+            cert_path, key_path, tls_fingerprint = ensure_tls_cert(cfg.config_dir)
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_context.load_cert_chain(str(cert_path), str(key_path))
+        except Exception as exc:
+            print(f"Error: could not enable TLS: {exc}", file=sys.stderr)
+            return 1
+        _log(f"TLS enabled (cert={cert_path}, sha256={tls_fingerprint})")
+
+    dynamic_peers: List[Peer] = _build_static_peers(
+        cfg.peers,
+        cfg.port,
+        load_peer_fingerprints(cfg.config_dir),
+    )
     dynamic_peers_lock = threading.Lock()
 
     def current_name() -> str:
@@ -176,7 +247,7 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
     pairing = PairingManager(
         ensure_token=ensure_daemon_token,
         device_name=current_name,
-        cert_fingerprint=(lambda: ensure_tls_cert(cfg.config_dir)[2]) if cfg.tls else None,
+        cert_fingerprint=(lambda: tls_fingerprint) if cfg.tls else None,
         on_peer_joined=on_peer_joined,
         log=_log,
     )
@@ -188,7 +259,7 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
             capabilities=lambda: ["clip", "pair"],
             is_pairing_active=pairing.is_active,
             tls=cfg.tls,
-            fingerprint=(ensure_tls_cert(cfg.config_dir)[2] if cfg.tls else None),
+            fingerprint=tls_fingerprint,
             discovery_port=cfg.discovery_port,
             log=_log,
         )
@@ -206,8 +277,19 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
                 if bind_ip in ("0.0.0.0", "::", None)
                 else bind_ip
             ) or "127.0.0.1"
-            self_url = f"http://{self_addr}:{cfg.port}"
-            ts_peers.insert(0, Peer(name=current_name(), base_url=self_url, address=self_addr, is_self=True))
+            self_scheme = "https" if cfg.tls else "http"
+            self_url = f"{self_scheme}://{self_addr}:{cfg.port}"
+            ts_peers.insert(
+                0,
+                Peer(
+                    name=current_name(),
+                    base_url=self_url,
+                    address=self_addr,
+                    is_self=True,
+                    tls=cfg.tls,
+                    cert_fingerprint=tls_fingerprint,
+                ),
+            )
 
         lan_peers = lan_disc.peers() if lan_disc is not None else []
         with dynamic_peers_lock:
@@ -251,21 +333,9 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         list_devices=list_peers,
         is_paused=cfg.is_paused,
         pairing=pairing,
+        ssl_context=ssl_context,
         log=_log,
     )
-
-    if cfg.tls:
-        try:
-            cert_path, key_path, _fp = ensure_tls_cert(cfg.config_dir)
-            import ssl
-
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(str(cert_path), str(key_path))
-            server.socket = context.wrap_socket(server.socket, server_side=True)
-            _log(f"TLS enabled (cert={cert_path})")
-        except Exception as exc:
-            _log(f"TLS disabled: {exc}")
-            cfg.tls = False
 
     if lan_disc is not None:
         lan_disc.start()
@@ -287,8 +357,9 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _shutdown)
 
+    listen_scheme = "https" if cfg.tls else "http"
     _log(
-        f"listening on http://{bind_ip}:{cfg.port} "
+        f"listening on {listen_scheme}://{bind_ip}:{cfg.port} "
         f"(device={current_name()}, auth={cfg.auth_mode}, backend={backend.name}, "
         f"lan_discovery={'on' if lan_disc else 'off'})"
     )
@@ -308,7 +379,7 @@ def cmd_status(cfg: Config, target: Optional[str] = None) -> int:
     print(f"Sync state: {'paused' if paused else 'active'} (config: {cfg.config_dir})")
     try:
         status, _, body = _api_request(cfg, "GET", "/v1/health", target=target, timeout=5.0)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"Daemon:     offline ({exc})")
         return 1
     if status != 200:
@@ -327,7 +398,7 @@ def cmd_status(cfg: Config, target: Optional[str] = None) -> int:
 def cmd_devices(cfg: Config, target: Optional[str] = None) -> int:
     try:
         status, _, body = _api_request(cfg, "GET", "/v1/devices", target=target, timeout=8.0)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"Error: cannot reach daemon ({exc})", file=sys.stderr)
         return 1
     if status != 200:
@@ -351,7 +422,7 @@ def cmd_pair(cfg: Config, *, ttl: int) -> int:
             content_type="application/json; charset=utf-8",
             timeout=5.0,
         )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(
             f"Error: cannot reach local Magic Clipboard daemon ({exc}). "
             "Start it with `magic-clipboard serve --mode auto`.",
@@ -364,7 +435,8 @@ def cmd_pair(cfg: Config, *, ttl: int) -> int:
     info = json.loads(body.decode("utf-8"))
     code = info["code"]
     lan_ip = detect_lan_ipv4() or "127.0.0.1"
-    host_url = f"http://{lan_ip}:{cfg.port}"
+    host_scheme = "https" if cfg.tls else "http"
+    host_url = f"{host_scheme}://{lan_ip}:{cfg.port}"
     print(f"One-time pairing code:  {code}  (expires in {info['expires_in']}s, single-use)")
     print("On the other device on the same Wi-Fi, run:")
     print(f"  magic-clipboard join {code}")
@@ -372,24 +444,49 @@ def cmd_pair(cfg: Config, *, ttl: int) -> int:
     return 0
 
 
-def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
-    target_url: Optional[str] = None
-    if host:
-        target_url, _ = normalize_peer_url(host, cfg.port)
-    else:
-        found = scan_lan_peers(timeout=2.5, discovery_port=cfg.discovery_port)
-        active = [p for p in found if p.pairing_active]
-        candidates = active or found
-        if not candidates:
-            print(
-                "Error: no Magic Clipboard peer found on local Wi-Fi.\n"
-                "Pass --host http://<LAN-IP>:8488 or ensure `magic-clipboard serve --mode auto` is running on the host.",
-                file=sys.stderr,
+def _claim_pairing_once(
+    target_url: str,
+    req_body: bytes,
+) -> Tuple[int, str, Optional[dict], Optional[str]]:
+    """POST /v1/pair/claim, returning (status, raw_text, payload, observed_tls_fingerprint)."""
+    if target_url.startswith("https://"):
+        parsed = urllib.parse.urlsplit(target_url)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(
+            parsed.hostname or "",
+            parsed.port or 443,
+            timeout=10.0,
+            context=context,
+        )
+        try:
+            conn.connect()
+            der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
+            observed_fp = hashlib.sha256(der).hexdigest() if der else None
+            base_path = parsed.path.rstrip("/")
+            path = f"{base_path}/v1/pair/claim" if base_path else "/v1/pair/claim"
+            conn.request(
+                "POST",
+                path,
+                body=req_body,
+                headers={
+                    CLIP_HEADER: "1",
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Connection": "close",
+                },
             )
-            return 1
-        target_url = candidates[0].base_url
+            resp = conn.getresponse()
+            raw_bytes = resp.read()
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(raw_text) if raw_text else None
+            except ValueError:
+                payload = None
+            return resp.status, raw_text, payload if isinstance(payload, dict) else None, observed_fp
+        finally:
+            conn.close()
 
-    req_body = json.dumps({"code": code, "name": cfg.device_name, "port": cfg.port}).encode("utf-8")
     req = urllib.request.Request(
         f"{target_url.rstrip('/')}/v1/pair/claim",
         data=req_body,
@@ -401,32 +498,93 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
     )
     try:
         with urllib.request.urlopen(req, timeout=10.0) as resp:
+            raw_text = resp.read().decode("utf-8", errors="replace")
             status = resp.status
-            payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        err.close()
-        print(f"Error: pairing rejected (HTTP {err.code}): {raw}", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        print(f"Error: cannot reach {target_url} ({exc})", file=sys.stderr)
-        return 1
+        try:
+            raw_text = err.read().decode("utf-8", errors="replace")
+            status = err.code
+        finally:
+            err.close()
+    try:
+        payload_obj = json.loads(raw_text) if raw_text else None
+    except ValueError:
+        payload_obj = None
+    return status, raw_text, payload_obj if isinstance(payload_obj, dict) else None, None
 
-    if status != 200 or not payload.get("token"):
+
+def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
+    candidate_urls: List[str] = []
+    if host:
+        base_url, _ = normalize_peer_url(host, cfg.port)
+        candidate_urls.append(base_url)
+        if base_url.startswith("http://"):
+            # The host may be running with --tls; fall back to HTTPS if plain HTTP fails.
+            candidate_urls.append(base_url.replace("http://", "https://", 1))
+    else:
+        found = scan_lan_peers(timeout=2.5, discovery_port=cfg.discovery_port)
+        active = [p for p in found if p.pairing_active]
+        candidates = active or found
+        if not candidates:
+            print(
+                "Error: no Magic Clipboard peer found on local Wi-Fi.\n"
+                "Pass --host https://<LAN-IP>:8488 or ensure `magic-clipboard serve --mode auto` is running on the host.",
+                file=sys.stderr,
+            )
+            return 1
+        base_url = candidates[0].base_url
+        candidate_urls.append(base_url)
+        if base_url.startswith("http://"):
+            candidate_urls.append(base_url.replace("http://", "https://", 1))
+
+    req_body = json.dumps({"code": code, "name": cfg.device_name, "port": cfg.port}).encode("utf-8")
+    target_url = candidate_urls[0]
+    status = 0
+    raw_text = ""
+    payload: Optional[dict] = None
+    observed_fp: Optional[str] = None
+    last_exc: Optional[Exception] = None
+    for candidate in candidate_urls:
+        target_url = candidate
+        try:
+            status, raw_text, payload, observed_fp = _claim_pairing_once(candidate, req_body)
+            last_exc = None
+            break
+        except (OSError, http.client.HTTPException) as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        print(f"Error: cannot reach {candidate_urls[-1]} ({last_exc})", file=sys.stderr)
+        return 1
+    if status != 200:
+        print(f"Error: pairing rejected (HTTP {status}): {raw_text}", file=sys.stderr)
+        return 1
+    if not payload or not payload.get("token"):
         print(f"Error: unexpected pairing response: {payload}", file=sys.stderr)
         return 1
 
-    tok_path = save_token(cfg.config_dir, str(payload["token"]))
-    fp = payload.get("fingerprint")
-    if fp and target_url.startswith("http://"):
-        target_url = target_url.replace("http://", "https://", 1)
-    if fp:
-        try:
-            (cfg.config_dir / "fingerprints.json").write_text(
-                json.dumps({target_url: fp}, indent=2) + "\n", encoding="utf-8"
+    pinned_fp: Optional[str] = None
+    if target_url.startswith("https://"):
+        response_fp = normalize_fingerprint(payload.get("fingerprint"))
+        if not observed_fp:
+            print("Error: TLS peer did not present a parseable certificate", file=sys.stderr)
+            return 1
+        if not response_fp:
+            print(
+                "Error: TLS peer did not publish a certificate fingerprint in its pairing response",
+                file=sys.stderr,
             )
-        except OSError:
-            pass
+            return 1
+        if not hmac.compare_digest(response_fp, observed_fp):
+            print(
+                "Error: TLS certificate fingerprint does not match the pairing response",
+                file=sys.stderr,
+            )
+            return 1
+        pinned_fp = observed_fp
+        save_peer_fingerprint(cfg.config_dir, target_url, pinned_fp)
+
+    tok_path = save_token(cfg.config_dir, str(payload["token"]))
     peers = list(cfg.peers)
     if target_url not in peers:
         peers.append(target_url)
@@ -434,6 +592,8 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
     cfg_path = update_config_json(cfg.config_dir, {"auth_mode": auth_mode, "peers": peers, "lan_discovery": True})
     print(f"Paired with {payload.get('device', target_url)} ({target_url})")
     print(f"Saved 0600 bearer token -> {tok_path}")
+    if pinned_fp:
+        print(f"Pinned SHA-256 fingerprint -> {pinned_fp}")
     print(f"Updated config -> {cfg_path} (auth_mode={auth_mode})")
     return 0
 
@@ -475,7 +635,7 @@ def cmd_push(cfg: Config, *, text: Optional[str], file_path: Optional[str], targ
             target=target,
             timeout=15.0,
         )
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"Error: push failed ({exc})", file=sys.stderr)
         return 1
     if status != 200:
@@ -489,7 +649,7 @@ def cmd_push(cfg: Config, *, text: Optional[str], file_path: Optional[str], targ
 def cmd_pull(cfg: Config, *, target: Optional[str], out_file: Optional[str]) -> int:
     try:
         status, headers, body = _api_request(cfg, "GET", "/v1/clip/latest", target=target, timeout=10.0)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"Error: pull failed ({exc})", file=sys.stderr)
         return 1
     if status == 204:
@@ -616,6 +776,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cfg.skip_passwords = False
         if getattr(args, "tls", False):
             cfg.tls = True
+            # Persist so local CLI commands (status/pair/devices/push) know to use HTTPS + pinning.
+            try:
+                update_config_json(cfg.config_dir, {"tls": True})
+            except OSError:
+                pass
         return cmd_serve(cfg, no_watch=args.no_watch, mode=args.mode)
 
     if args.command == "status":

@@ -64,6 +64,7 @@ class DiscoveredLanPeer:
     capabilities: List[str]
     last_seen: float
     tls: bool = False
+    # Legacy/display only: UDP beacons are unauthenticated and this value is NEVER trusted for pinning.
     fingerprint: Optional[str] = None
 
     @property
@@ -72,6 +73,7 @@ class DiscoveredLanPeer:
         return f"{scheme}://{self.address}:{self.port}"
 
     def to_peer(self) -> Peer:
+        # Pinned fingerprints must come from persisted pairing config, never from UDP beacons.
         return Peer(
             name=self.name,
             base_url=self.base_url,
@@ -80,7 +82,7 @@ class DiscoveredLanPeer:
             is_self=False,
             trusted=False,
             tls=self.tls,
-            cert_fingerprint=self.fingerprint,
+            cert_fingerprint=None,
         )
 
 
@@ -105,8 +107,7 @@ def encode_beacon(
         "pair": bool(pairing_active),
         "tls": bool(tls),
     }
-    if fingerprint:
-        payload["fp"] = fingerprint
+    # Deliberately do not broadcast [fingerprint]: unauthenticated UDP beacons must not be used for pinning.
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 

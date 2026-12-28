@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import hmac
+import http.client
 import io
 import ipaddress
 import json
@@ -11,6 +13,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -20,6 +23,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from .config import normalize_fingerprint
 
 CLIP_HEADER = "X-Magic-Clipboard"
 LEGACY_CLIP_HEADER = "X-Tailclip"
@@ -38,6 +43,8 @@ class Peer:
     is_self: bool = False
     # True for Tailscale and paired/configured peers; False for unpaired UDP LAN beacons.
     trusted: bool = True
+    tls: bool = False
+    cert_fingerprint: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -602,6 +609,96 @@ class RequestAuthenticator:
         return AuthResult(False, "unauthorized: valid bearer token required")
 
 
+class TLSPinError(RuntimeError):
+    """Raised when a TLS peer's certificate does not match its pinned fingerprint."""
+
+
+def _insecure_client_context() -> ssl.SSLContext:
+    """TLS client context that leaves identity verification to explicit cert pinning."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that verifies the pinned cert fingerprint on the request connection itself."""
+
+    def __init__(
+        self,
+        host: str,
+        port: Optional[int] = None,
+        *,
+        expected_fingerprint: str,
+        **kwargs: object,
+    ) -> None:
+        kwargs.pop("context", None)
+        super().__init__(host, port=port, context=_insecure_client_context(), **kwargs)
+        norm_fp = normalize_fingerprint(expected_fingerprint)
+        if not norm_fp:
+            raise TLSPinError("missing pinned TLS certificate fingerprint")
+        self._expected_fingerprint = norm_fp
+
+    def connect(self) -> None:
+        super().connect()
+        sock = self.sock
+        cert_der = sock.getpeercert(binary_form=True) if sock is not None else None
+        if not cert_der:
+            try:
+                if sock is not None:
+                    sock.close()
+            finally:
+                self.sock = None
+            raise TLSPinError("peer did not present a TLS certificate")
+        actual = hashlib.sha256(cert_der).hexdigest()
+        if not hmac.compare_digest(actual, self._expected_fingerprint):
+            try:
+                if sock is not None:
+                    sock.close()
+            finally:
+                self.sock = None
+            raise TLSPinError("TLS certificate fingerprint mismatch")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib handler using _PinnedHTTPSConnection for same-connection cert pinning."""
+
+    def __init__(self, expected_fingerprint: str) -> None:
+        super().__init__(context=_insecure_client_context())
+        self._expected_fingerprint = expected_fingerprint
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(self._make_connection, req)
+
+    def _make_connection(self, host: str, **kwargs: object) -> _PinnedHTTPSConnection:
+        kwargs.pop("context", None)
+        return _PinnedHTTPSConnection(
+            host,
+            expected_fingerprint=self._expected_fingerprint,
+            **kwargs,
+        )
+
+
+def pinned_urlopen(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    fingerprint: Optional[str],
+) -> http.client.HTTPResponse:
+    """Open an HTTP(S) URL; HTTPS requests are pinned to [fingerprint] on the same connection."""
+    scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+    if scheme == "https":
+        norm_fp = normalize_fingerprint(fingerprint)
+        if not norm_fp:
+            raise TLSPinError(
+                f"no pinned TLS certificate fingerprint for {req.full_url}; "
+                "pair with this peer again or add its fingerprint to fingerprints.json"
+            )
+        opener = urllib.request.build_opener(_PinnedHTTPSHandler(norm_fp))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 class PeerTransport:
     """HTTP client helpers for pushing and pulling clips between Magic Clipboard peers."""
 
@@ -633,7 +730,11 @@ class PeerTransport:
         view = memoryview(data)
         body = (view[i : i + CLIP_CHUNK_BYTES] for i in range(0, len(view), CLIP_CHUNK_BYTES))
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with pinned_urlopen(
+            req,
+            timeout=self.timeout,
+            fingerprint=getattr(peer, "cert_fingerprint", None),
+        ) as resp:
             raw = resp.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
 
@@ -644,7 +745,11 @@ class PeerTransport:
             method="GET",
             headers=self._headers(include_token=bool(getattr(peer, "trusted", True))),
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with pinned_urlopen(
+            req,
+            timeout=self.timeout,
+            fingerprint=getattr(peer, "cert_fingerprint", None),
+        ) as resp:
             if resp.status == 204:
                 return None
             if resp.status != 200:
