@@ -70,6 +70,36 @@ class LanDiscoveryTests(unittest.TestCase):
         laptop = next(p for p in merged if p.name == "laptop")
         self.assertEqual(laptop.base_url, "http://100.64.0.11:8488")
 
+    def test_paired_static_peer_stays_trusted_over_lan_beacon_and_untrusted_skipped(self) -> None:
+        static_peers = [
+            Peer("paired-lan", "http://192.0.2.50:8488", "192.0.2.50", "macOS", is_self=False, trusted=True),
+        ]
+        lan_peers = [
+            Peer("paired-lan", "http://192.0.2.50:8488", "192.0.2.50", "darwin", is_self=False, trusted=False),
+            Peer("stranger-lan", "http://192.0.2.99:8488", "192.0.2.99", "windows", is_self=False, trusted=False),
+        ]
+        merged = merge_peers_tailscale_first([], lan_peers, static_peers)
+        by_url = {p.base_url: p for p in merged}
+        self.assertTrue(by_url["http://192.0.2.50:8488"].trusted)
+        self.assertFalse(by_url["http://192.0.2.99:8488"].trusted)
+
+        # SyncEngine must never broadcast or catch_up against untrusted LAN-discovered peers
+        pushed: list[str] = []
+        fetched: list[str] = []
+        engine = SyncEngine(
+            backend=MemoryBackend(),
+            device_name=lambda: "host-a",
+            list_peers=lambda: merged,
+            push_peer=lambda peer, *a, **k: pushed.append(peer.base_url) or {},
+            fetch_peer=lambda peer: fetched.append(peer.base_url) or None,
+        )
+        from magic_clipboard.sync import ClipItem
+
+        engine.broadcast(ClipItem("text", "text/plain; charset=utf-8", b"hello", 1000, "host-a", "abc"))
+        engine.catch_up()
+        self.assertEqual(pushed, ["http://192.0.2.50:8488"])
+        self.assertEqual(fetched, ["http://192.0.2.50:8488"])
+
 
 class PairingTests(unittest.TestCase):
     def test_single_use_expiry_and_brute_force_lockout(self) -> None:

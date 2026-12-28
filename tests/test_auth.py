@@ -9,8 +9,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from magic_clipboard.config import Config
+from magic_clipboard.config import Config, save_token
+from magic_clipboard.server import _parse_incoming_payload
 from magic_clipboard.transport import (
+    Peer,
+    PeerTransport,
     RequestAuthenticator,
     TailscaleIdentity,
     has_clip_csrf_guard,
@@ -231,6 +234,85 @@ class TestBearerTokenAuth(unittest.TestCase):
 
         lan_bad = hybrid.authenticate("192.0.2.77", {"Host": "192.0.2.10:8488", "X-Magic-Clipboard": "1"})
         self.assertFalse(lan_bad.allowed)
+
+        # Invalid device names with control chars or excess length fall back to client_ip
+        bad_hdr = auth.authenticate(
+            "192.0.2.50",
+            {"Host": "192.0.2.10:8488", "Authorization": "Bearer super-secret-token-value", "X-Clip-Device": "bad\nname"},
+        )
+        self.assertTrue(bad_hdr.allowed)
+        self.assertEqual(bad_hdr.device_name, "192.0.2.50")
+
+        # Incoming JSON 'from' validation rejects unsafe names
+        _snap, _at, origin = _parse_incoming_payload(
+            json.dumps({"kind": "text", "text": "hi", "from": "evil\r\n<script>"}).encode("utf-8"),
+            "application/json",
+            {},
+            1024,
+        )
+        self.assertIsNone(origin)
+
+    def test_save_token_rejects_symlink_and_handles_missing_getuid(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = Path(tmp) / "real"
+            real_dir.mkdir()
+            link_dir = Path(tmp) / "link"
+            try:
+                link_dir.symlink_to(real_dir, target_is_directory=True)
+            except OSError:
+                self.skipTest("symlinks unavailable on this platform")
+            with self.assertRaises(ValueError):
+                save_token(link_dir, "tok-123")
+
+            # Token file symlink is also rejected
+            tok_target = Path(tmp) / "outside"
+            tok_target.write_text("old", encoding="utf-8")
+            (real_dir / "token").symlink_to(tok_target)
+            with self.assertRaises(ValueError):
+                save_token(real_dir, "tok-123")
+
+    def test_peer_transport_omits_bearer_for_untrusted_peers(self) -> None:
+        import http.server
+        import threading
+
+        seen_auth: list[str | None] = []
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                seen_auth.append(self.headers.get("Authorization"))
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_GET(self) -> None:
+                seen_auth.append(self.headers.get("Authorization"))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            tr = PeerTransport(token="secret-tok-abc")
+            untrusted = Peer("stranger", f"http://127.0.0.1:{port}", "127.0.0.1", "linux", trusted=False)
+            trusted = Peer("paired", f"http://127.0.0.1:{port}", "127.0.0.1", "linux", trusted=True)
+
+            tr.push_clip(untrusted, "text", "text/plain; charset=utf-8", b"hi", 1000, "me")
+            tr.fetch_latest(untrusted)
+            tr.push_clip(trusted, "text", "text/plain; charset=utf-8", b"hi", 1001, "me")
+            tr.fetch_latest(trusted)
+            self.assertEqual(seen_auth, [None, None, "Bearer secret-tok-abc", "Bearer secret-tok-abc"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

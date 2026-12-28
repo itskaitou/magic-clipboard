@@ -231,7 +231,9 @@ class SyncEngine:
             http_peers = [
                 p
                 for p in self._list_peers()
-                if not p.is_self and (not exclude_lower or p.name.lower() != exclude_lower)
+                if not p.is_self
+                and getattr(p, "trusted", True)
+                and (not exclude_lower or p.name.lower() != exclude_lower)
             ]
         except Exception as exc:
             self._log(f"peer discovery failed: {exc}")
@@ -306,7 +308,7 @@ class SyncEngine:
         if self._is_paused():
             return None
         try:
-            peers = [p for p in self._list_peers() if not p.is_self]
+            peers = [p for p in self._list_peers() if not p.is_self and getattr(p, "trusted", True)]
         except Exception as exc:
             self._log(f"catch-up peer discovery failed: {exc}")
             return None

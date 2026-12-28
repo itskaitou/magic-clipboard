@@ -75,6 +75,7 @@ class DiscoveredLanPeer:
             address=self.address,
             os=self.os,
             is_self=False,
+            trusted=False,
         )
 
 
@@ -131,12 +132,19 @@ def merge_peers_tailscale_first(
     lan_peers: List[Peer],
     static_peers: List[Peer],
 ) -> List[Peer]:
-    """Merge Tailscale, LAN, and static peers while preferring Tailscale whenever a peer exists on both."""
+    """Merge Tailscale, paired/static, and LAN peers while keeping trusted peers ahead of unpaired beacons."""
     result: List[Peer] = []
     seen_urls: set[str] = set()
     seen_names: set[str] = set()
 
     for p in tailscale_peers:
+        result.append(p)
+        seen_urls.add(p.base_url)
+        seen_names.add(p.name.lower())
+
+    for p in static_peers:
+        if p.base_url in seen_urls:
+            continue
         result.append(p)
         seen_urls.add(p.base_url)
         seen_names.add(p.name.lower())
@@ -147,12 +155,6 @@ def merge_peers_tailscale_first(
         result.append(p)
         seen_urls.add(p.base_url)
         seen_names.add(p.name.lower())
-
-    for p in static_peers:
-        if p.base_url in seen_urls:
-            continue
-        result.append(p)
-        seen_urls.add(p.base_url)
     return result
 
 

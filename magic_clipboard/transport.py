@@ -36,6 +36,8 @@ class Peer:
     address: str
     os: str = "unknown"
     is_self: bool = False
+    # True for Tailscale and paired/configured peers; False for unpaired UDP LAN beacons.
+    trusted: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -571,6 +573,8 @@ class RequestAuthenticator:
                 (v.strip() for k, v in headers.items() if k.lower() == "x-clip-device"),
                 None,
             )
+            if claimed and not (len(claimed) <= 64 and re.fullmatch(r"[A-Za-z0-9 ._-]+", claimed)):
+                claimed = None
             return AuthResult(True, "bearer token verified", device_name=claimed or client_ip, via="token")
 
         if is_loopback(client_ip) or (self.server_bind_ip and client_ip == self.server_bind_ip):
@@ -605,9 +609,9 @@ class PeerTransport:
         self.token = token
         self.timeout = timeout
 
-    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _headers(self, extra: Optional[Dict[str, str]] = None, *, include_token: bool = True) -> Dict[str, str]:
         headers = {CLIP_HEADER: "1"}
-        if self.token:
+        if include_token and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if extra:
             headers.update(extra)
@@ -620,7 +624,8 @@ class PeerTransport:
             {
                 "Content-Type": mime,
                 "X-Clip-Device": origin,
-            }
+            },
+            include_token=bool(getattr(peer, "trusted", True)),
         )
         # A socket timeout covers one whole sendall(), so a body sent in one piece must finish within
         # it however large it is. Sent in chunks, the timeout means "no progress" instead.
@@ -634,7 +639,11 @@ class PeerTransport:
 
     def fetch_latest(self, peer: Peer) -> Optional[dict]:
         url = f"{peer.base_url}/v1/clip/latest"
-        req = urllib.request.Request(url, method="GET", headers=self._headers())
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers=self._headers(include_token=bool(getattr(peer, "trusted", True))),
+        )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             if resp.status == 204:
                 return None
