@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read() if os.path.isfile("CHANGELOG.md") else ""
+          pat = re.compile(rf"^##\s+v?{re.escape(ver)}\b[^\n]*\n(.*?)(?=^##\s+|\Z)", re.M | re.S)
+          m = pat.search(text)
+          body = m.group(1).strip() if m else ""
+          body = re.sub(r"\n+---\s*$", "", body).strip()
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as fh:
+              fh.write(body + ("\n" if body else ""))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_notes={'true' if body else 'false'}\n")
+          PY
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$HAS_NOTES" = "true" ]; then
+              gh release edit "$TAG" --title "Magic Clipboard $TAG" --notes-file /tmp/release-notes.md
+            fi
+          else
+            if [ "$HAS_NOTES" = "true" ]; then
+              gh release create "$TAG" --title "Magic Clipboard $TAG" --notes-file /tmp/release-notes.md
+            else
+              gh release create "$TAG" --title "Magic Clipboard $TAG" --generate-notes
+            fi
+          fi

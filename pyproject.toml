@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magic-clipboard"
-version = "0.1.0"
+version = "0.1.1"
 description = "Universal clipboard for every device — macOS, Linux, Windows, Android, and iOS. Zero cloud, zero external dependencies."
 readme = "README.md"
 license = {text = "MIT"}
