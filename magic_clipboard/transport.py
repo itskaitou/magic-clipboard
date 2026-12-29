@@ -45,6 +45,9 @@ class Peer:
     trusted: bool = True
     tls: bool = False
     cert_fingerprint: Optional[str] = None
+    # Tailscale already authenticates/encrypts transport, so HTTPS to a Tailscale peer may rely on
+    # the tailnet instead of a pinned self-signed certificate.
+    allow_unpinned_tls: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -246,13 +249,18 @@ class TailscaleIdentity:
         cache_ttl: float = 600.0,
         device_ttl: float = 20.0,
         probe_peer: Optional[Callable[[str, int], Optional[dict]]] = None,
+        tls: bool = False,
     ) -> None:
         self.port = port
+        self.tls = tls
         self._exec = ts_exec
         self._now = now
         self._cache_ttl = cache_ttl
         self._device_ttl = device_ttl
-        self._probe = probe_peer or self._default_probe
+        if probe_peer is not None:
+            self._probe = probe_peer
+        else:
+            self._probe = lambda ip, port: self._default_probe(ip, port, tls=tls)
         self._lock = threading.Lock()
         self._whois_cache: Dict[str, Tuple[bool, Optional[str], Optional[str], float]] = {}
         self._self_login: Optional[str] = None
@@ -343,13 +351,23 @@ class TailscaleIdentity:
         return any(address in (p.get("TailscaleIPs") or []) and p.get("Online") is False for p in peers)
 
     @staticmethod
-    def _default_probe(ip: str, port: int) -> Optional[dict]:
-        url = f"http://{ip}:{port}/v1/health"
+    def _default_probe(ip: str, port: int, *, tls: bool = False) -> Optional[dict]:
+        scheme = "https" if tls else "http"
+        url = f"{scheme}://{ip}:{port}/v1/health"
         req = urllib.request.Request(url, headers={CLIP_HEADER: "1"})
         try:
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return json.loads(resp.read().decode("utf-8"))
+            if tls:
+                # Over Tailscale the tailnet already authenticates the peer; self-signed certs
+                # cannot be verified by a public CA, so use the tailnet trust boundary.
+                with urllib.request.urlopen(
+                    req, timeout=2.0, context=_insecure_client_context()
+                ) as resp:
+                    if resp.status == 200:
+                        return json.loads(resp.read().decode("utf-8"))
+            else:
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        return json.loads(resp.read().decode("utf-8"))
         except Exception:
             return None
         return None
@@ -393,12 +411,15 @@ class TailscaleIdentity:
             if not info:
                 return None
             resolved_name = info.get("name") or name
+            scheme = "https" if self.tls else "http"
             return Peer(
                 name=resolved_name,
-                base_url=f"http://{ip}:{self.port}",
+                base_url=f"{scheme}://{ip}:{self.port}",
                 address=ip,
                 os=os_name,
                 is_self=False,
+                tls=self.tls,
+                allow_unpinned_tls=self.tls,
             )
 
         others: List[Peer] = []
@@ -409,13 +430,16 @@ class TailscaleIdentity:
                     key=lambda p: p.name.lower(),
                 )
 
+        scheme = "https" if self.tls else "http"
         result = [
             Peer(
                 name=my_name,
-                base_url=f"http://{my_ip}:{self.port}",
+                base_url=f"{scheme}://{my_ip}:{self.port}",
                 address=my_ip,
                 os=my_os,
                 is_self=True,
+                tls=self.tls,
+                allow_unpinned_tls=self.tls,
             ),
             *others,
         ]
@@ -684,18 +708,25 @@ def pinned_urlopen(
     *,
     timeout: float,
     fingerprint: Optional[str],
+    allow_unpinned: bool = False,
 ) -> http.client.HTTPResponse:
     """Open an HTTP(S) URL; HTTPS requests are pinned to [fingerprint] on the same connection."""
     scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
     if scheme == "https":
         norm_fp = normalize_fingerprint(fingerprint)
-        if not norm_fp:
-            raise TLSPinError(
-                f"no pinned TLS certificate fingerprint for {req.full_url}; "
-                "pair with this peer again or add its fingerprint to fingerprints.json"
+        if norm_fp:
+            opener = urllib.request.build_opener(_PinnedHTTPSHandler(norm_fp))
+            return opener.open(req, timeout=timeout)
+        if allow_unpinned:
+            # Only for Tailscale peers: the tailnet already authenticates the connection.
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=_insecure_client_context())
             )
-        opener = urllib.request.build_opener(_PinnedHTTPSHandler(norm_fp))
-        return opener.open(req, timeout=timeout)
+            return opener.open(req, timeout=timeout)
+        raise TLSPinError(
+            f"no pinned TLS certificate fingerprint for {req.full_url}; "
+            "pair with this peer again or add its fingerprint to fingerprints.json"
+        )
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -734,6 +765,7 @@ class PeerTransport:
             req,
             timeout=self.timeout,
             fingerprint=getattr(peer, "cert_fingerprint", None),
+            allow_unpinned=bool(getattr(peer, "allow_unpinned_tls", False)),
         ) as resp:
             raw = resp.read()
             return json.loads(raw.decode("utf-8")) if raw else {}
@@ -749,6 +781,7 @@ class PeerTransport:
             req,
             timeout=self.timeout,
             fingerprint=getattr(peer, "cert_fingerprint", None),
+            allow_unpinned=bool(getattr(peer, "allow_unpinned_tls", False)),
         ) as resp:
             if resp.status == 204:
                 return None

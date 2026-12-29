@@ -41,6 +41,7 @@ from .transport import (
     PeerTransport,
     RequestAuthenticator,
     TailscaleIdentity,
+    TLSPinError,
     normalize_peer_url,
     pinned_urlopen,
     push_taildrop_clip,
@@ -51,6 +52,63 @@ from .transport import (
 def _log(msg: str) -> None:
     stamp = time.strftime("%H:%M:%S")
     print(f"[{stamp}] magic-clipboard: {msg}", flush=True)
+
+
+def _persist_tls_setting(cfg: Config, enabled: bool) -> None:
+    try:
+        update_config_json(cfg.config_dir, {"tls": enabled})
+    except OSError:
+        pass
+
+
+def _joined_peer(
+    cfg: Config,
+    peer_name: str,
+    peer_ip: str,
+    peer_port: int,
+    peer_tls: bool,
+    peer_fingerprint: Optional[str],
+) -> Peer:
+    """Build the peer entry for a guest that just completed pairing.
+
+    A TLS guest is pinned to the fingerprint it supplied in the claim. A plain-HTTP guest is only
+    trusted when this host is also serving plain HTTP; when this host has TLS enabled we never send
+    the bearer token (or clipboard) to a non-TLS peer over cleartext Wi-Fi.
+    """
+    fp = normalize_fingerprint(peer_fingerprint) if peer_tls else None
+    scheme = "https" if peer_tls else "http"
+    url = f"{scheme}://{peer_ip}:{peer_port}"
+    if peer_tls and fp:
+        return Peer(
+            name=peer_name,
+            base_url=url,
+            address=peer_ip,
+            os="lan",
+            is_self=False,
+            trusted=True,
+            tls=True,
+            cert_fingerprint=fp,
+        )
+    if peer_tls:
+        # Guest claimed TLS but gave no usable certificate pin; never trust it.
+        return Peer(
+            name=peer_name,
+            base_url=url,
+            address=peer_ip,
+            os="lan",
+            is_self=False,
+            trusted=False,
+            tls=True,
+        )
+    return Peer(
+        name=peer_name,
+        base_url=url,
+        address=peer_ip,
+        os="lan",
+        is_self=False,
+        trusted=not cfg.tls,
+        tls=False,
+    )
 
 
 def _resolve_local_url(cfg: Config) -> str:
@@ -121,6 +179,11 @@ def _api_request(
     local = target is None
     if target:
         base_url, _ = normalize_peer_url(target, cfg.port)
+        if "://" not in target.strip() and base_url.startswith("http://"):
+            # A bare IP/host with a stored TLS pin means this peer uses HTTPS.
+            https_base = "https://" + base_url[len("http://") :]
+            if https_base in load_peer_fingerprints(cfg.config_dir):
+                base_url = https_base
     else:
         base_url = _resolve_local_url(cfg)
     fingerprint: Optional[str] = None
@@ -159,6 +222,12 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         if not cfg.bind:
             cfg.bind = "0.0.0.0"
 
+    if cfg.auth_mode == "tailscale" and cfg.tls:
+        # Tailscale already encrypts transport; LAN TLS must never break Tailscale HTTP peers.
+        _log("TLS is only used for LAN mode; ignoring TLS in tailscale mode")
+        cfg.tls = False
+        _persist_tls_setting(cfg, False)
+
     backend = detect_backend(
         cfg.backend,
         extra_skip_types=cfg.extra_skip_types,
@@ -169,7 +238,7 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
     bind_ip = cfg.bind
 
     if cfg.auth_mode in ("tailscale", "both"):
-        ts_identity = TailscaleIdentity(port=cfg.port)
+        ts_identity = TailscaleIdentity(port=cfg.port, tls=cfg.tls)
         if not bind_ip:
             if cfg.auth_mode == "tailscale":
                 bind_ip = tailscale_ipv4()
@@ -207,6 +276,9 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         except Exception as exc:
             print(f"Error: could not enable TLS: {exc}", file=sys.stderr)
             return 1
+        # Persist only after the certificate is actually ready, so a failed generation
+        # cannot leave the next plain `serve` stuck trying to enable TLS.
+        _persist_tls_setting(cfg, True)
         _log(f"TLS enabled (cert={cert_path}, sha256={tls_fingerprint})")
 
     dynamic_peers: List[Peer] = _build_static_peers(
@@ -223,11 +295,22 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
 
     lan_disc: Optional[LanDiscovery] = None
 
-    def on_peer_joined(peer_name: str, peer_ip: str, peer_port: int) -> None:
-        url = f"http://{peer_ip}:{peer_port}"
+    def on_peer_joined(
+        peer_name: str,
+        peer_ip: str,
+        peer_port: int,
+        peer_tls: bool = False,
+        peer_fingerprint: Optional[str] = None,
+    ) -> None:
+        peer = _joined_peer(cfg, peer_name, peer_ip, peer_port, peer_tls, peer_fingerprint)
+        if not peer.trusted and cfg.tls:
+            _log(
+                f"paired guest {peer_name} ({peer_ip}) is not using TLS; "
+                "not sending bearer tokens or clips to it over HTTP"
+            )
         with dynamic_peers_lock:
-            if not any(p.base_url == url for p in dynamic_peers):
-                dynamic_peers.append(Peer(name=peer_name, base_url=url, address=peer_ip, os="lan", is_self=False))
+            if not any(p.base_url == peer.base_url for p in dynamic_peers):
+                dynamic_peers.append(peer)
 
     transport = PeerTransport(token=token)
     auth = RequestAuthenticator(
@@ -439,17 +522,44 @@ def cmd_pair(cfg: Config, *, ttl: int) -> int:
     host_url = f"{host_scheme}://{lan_ip}:{cfg.port}"
     print(f"One-time pairing code:  {code}  (expires in {info['expires_in']}s, single-use)")
     print("On the other device on the same Wi-Fi, run:")
-    print(f"  magic-clipboard join {code}")
-    print(f"  (or explicitly: magic-clipboard join {code} --host {host_url})")
+    if host_scheme == "https":
+        host_fp = normalize_fingerprint(info.get("fingerprint"))
+        if not host_fp:
+            try:
+                host_fp = read_cert_fingerprint(cfg.cert_path)
+            except Exception:
+                host_fp = None
+        if host_fp:
+            print(
+                f"  magic-clipboard join {code} --host {host_url} --fingerprint {host_fp}"
+            )
+            print(f"  (host TLS certificate SHA-256 fingerprint: {host_fp})")
+        else:
+            print(f"  magic-clipboard join {code} --host {host_url} --fingerprint <host-fingerprint>")
+    else:
+        print(f"  magic-clipboard join {code}")
+        print(f"  (or explicitly: magic-clipboard join {code} --host {host_url})")
     return 0
 
 
 def _claim_pairing_once(
     target_url: str,
     req_body: bytes,
+    *,
+    expected_fingerprint: Optional[str] = None,
 ) -> Tuple[int, str, Optional[dict], Optional[str]]:
-    """POST /v1/pair/claim, returning (status, raw_text, payload, observed_tls_fingerprint)."""
+    """POST /v1/pair/claim, returning (status, raw_text, payload, observed_tls_fingerprint).
+
+    For HTTPS the certificate fingerprint is checked right after the TLS handshake and BEFORE
+    the request body (which contains the pairing code) is written to the connection.
+    """
     if target_url.startswith("https://"):
+        expected_fp = normalize_fingerprint(expected_fingerprint)
+        if not expected_fp:
+            raise TLSPinError(
+                "TLS peer requires a pinned certificate fingerprint; "
+                "run `magic-clipboard pair` on the host and pass `--fingerprint`"
+            )
         parsed = urllib.parse.urlsplit(target_url)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
@@ -463,7 +573,11 @@ def _claim_pairing_once(
         try:
             conn.connect()
             der = conn.sock.getpeercert(binary_form=True) if conn.sock is not None else None
-            observed_fp = hashlib.sha256(der).hexdigest() if der else None
+            if not der:
+                raise TLSPinError("TLS peer did not present a parseable certificate")
+            observed_fp = hashlib.sha256(der).hexdigest()
+            if not hmac.compare_digest(observed_fp, expected_fp):
+                raise TLSPinError("TLS certificate fingerprint mismatch")
             base_path = parsed.path.rstrip("/")
             path = f"{base_path}/v1/pair/claim" if base_path else "/v1/pair/claim"
             conn.request(
@@ -513,14 +627,42 @@ def _claim_pairing_once(
     return status, raw_text, payload_obj if isinstance(payload_obj, dict) else None, None
 
 
-def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
+def cmd_join(cfg: Config, *, code: str, host: Optional[str], fingerprint: Optional[str] = None) -> int:
+    provided_fp = normalize_fingerprint(fingerprint) if fingerprint else None
+    if fingerprint and not provided_fp:
+        print(
+            "Error: invalid --fingerprint (expected a 64-character SHA-256 hex string)",
+            file=sys.stderr,
+        )
+        return 1
+
+    pins = load_peer_fingerprints(cfg.config_dir)
     candidate_urls: List[str] = []
+    expected_fp: Optional[str] = None
+
+    def _https_url(url: str) -> str:
+        if url.startswith("http://"):
+            return "https://" + url[len("http://") :]
+        return url
+
     if host:
         base_url, _ = normalize_peer_url(host, cfg.port)
-        candidate_urls.append(base_url)
-        if base_url.startswith("http://"):
-            # The host may be running with --tls; fall back to HTTPS if plain HTTP fails.
-            candidate_urls.append(base_url.replace("http://", "https://", 1))
+        https_url = _https_url(base_url)
+        saved_fp = pins.get(https_url)
+        tls_expected = bool(provided_fp or base_url.startswith("https://") or saved_fp)
+        if tls_expected:
+            expected_fp = provided_fp or saved_fp
+            if not expected_fp:
+                print(
+                    "Error: cannot verify the host's TLS certificate without its fingerprint.\n"
+                    "Run `magic-clipboard pair` on the host and pass `--fingerprint <sha256>` "
+                    "with the join command.",
+                    file=sys.stderr,
+                )
+                return 1
+            candidate_urls.append(https_url)
+        else:
+            candidate_urls.append(base_url)
     else:
         found = scan_lan_peers(timeout=2.5, discovery_port=cfg.discovery_port)
         active = [p for p in found if p.pairing_active]
@@ -528,16 +670,46 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
         if not candidates:
             print(
                 "Error: no Magic Clipboard peer found on local Wi-Fi.\n"
-                "Pass --host https://<LAN-IP>:8488 or ensure `magic-clipboard serve --mode auto` is running on the host.",
+                "Pass --host https://<LAN-IP>:8488 --fingerprint <sha256> "
+                "or ensure `magic-clipboard serve --mode auto` is running on the host.",
                 file=sys.stderr,
             )
             return 1
-        base_url = candidates[0].base_url
-        candidate_urls.append(base_url)
-        if base_url.startswith("http://"):
-            candidate_urls.append(base_url.replace("http://", "https://", 1))
+        peer = candidates[0]
+        base_url = peer.base_url
+        https_url = _https_url(base_url)
+        saved_fp = pins.get(https_url)
+        tls_expected = bool(provided_fp or peer.tls or saved_fp)
+        if tls_expected:
+            expected_fp = provided_fp or saved_fp
+            if not expected_fp:
+                print(
+                    "Error: the discovered host uses TLS, so its pairing code cannot be sent until "
+                    "its certificate is verified.\n"
+                    "Run `magic-clipboard pair` on the host and run the join command it prints "
+                    "(with --host <url> --fingerprint <sha256>).",
+                    file=sys.stderr,
+                )
+                return 1
+            candidate_urls.append(https_url)
+        else:
+            candidate_urls.append(base_url)
 
-    req_body = json.dumps({"code": code, "name": cfg.device_name, "port": cfg.port}).encode("utf-8")
+    # Advertise our own TLS endpoint so the host can pin us instead of sending tokens over HTTP.
+    peer_tls = bool(cfg.tls)
+    guest_fp: Optional[str] = None
+    if peer_tls:
+        try:
+            _, _, guest_fp = ensure_tls_cert(cfg.config_dir)
+        except Exception as exc:
+            print(f"Error: TLS is enabled but local certificate generation failed: {exc}", file=sys.stderr)
+            return 1
+
+    body_obj: dict = {"code": code, "name": cfg.device_name, "port": cfg.port, "tls": peer_tls}
+    if guest_fp:
+        body_obj["fingerprint"] = guest_fp
+    req_body = json.dumps(body_obj).encode("utf-8")
+
     target_url = candidate_urls[0]
     status = 0
     raw_text = ""
@@ -547,9 +719,16 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str]) -> int:
     for candidate in candidate_urls:
         target_url = candidate
         try:
-            status, raw_text, payload, observed_fp = _claim_pairing_once(candidate, req_body)
+            status, raw_text, payload, observed_fp = _claim_pairing_once(
+                candidate,
+                req_body,
+                expected_fingerprint=expected_fp,
+            )
             last_exc = None
             break
+        except TLSPinError as exc:
+            print(f"Error: TLS verification failed for {candidate}: {exc}", file=sys.stderr)
+            return 1
         except (OSError, http.client.HTTPException) as exc:
             last_exc = exc
             continue
@@ -705,7 +884,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--no-lan-discovery", action="store_true", help="Disable UDP shared Wi-Fi auto-discovery")
     p_serve.add_argument("--skip-passwords", action="store_true", help="Skip items tagged by password managers")
     p_serve.add_argument("--allow-passwords", action="store_true", help="Allow items tagged by password managers")
-    p_serve.add_argument("--tls", action="store_true", help="Enable TLS (self-signed cert) for LAN mode")
+    tls_group = p_serve.add_mutually_exclusive_group()
+    tls_group.add_argument("--tls", dest="tls", action="store_true", default=None, help="Enable TLS (self-signed cert) for LAN mode")
+    tls_group.add_argument("--no-tls", dest="tls", action="store_false", help="Disable TLS for LAN mode (clears saved tls setting)")
 
     p_status = sub.add_parser("status", help="Show local or remote daemon status")
     p_status.add_argument("--target", help="Optional peer URL/IP (default: local daemon)")
@@ -719,6 +900,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_join = sub.add_parser("join", help="Pair with another device on shared Wi-Fi using its 6-digit code")
     p_join.add_argument("code", help="6-digit pairing code printed by `magic-clipboard pair`")
     p_join.add_argument("--host", help="Optional host IP/URL (auto-discovered over Wi-Fi if omitted)")
+    p_join.add_argument(
+        "--fingerprint",
+        help="Host TLS certificate SHA-256 fingerprint printed by `magic-clipboard pair` (required for HTTPS hosts)",
+    )
 
     p_push = sub.add_parser("push", help="Push text or an image file to your devices")
     p_push.add_argument("--text", help="Text string to push")
@@ -774,13 +959,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cfg.skip_passwords = True
         elif args.allow_passwords:
             cfg.skip_passwords = False
-        if getattr(args, "tls", False):
-            cfg.tls = True
-            # Persist so local CLI commands (status/pair/devices/push) know to use HTTPS + pinning.
-            try:
-                update_config_json(cfg.config_dir, {"tls": True})
-            except OSError:
-                pass
+        if args.tls is not None:
+            cfg.tls = bool(args.tls)
+            if args.tls is False:
+                # Explicitly turning TLS off must stick even if the daemon fails to start later.
+                _persist_tls_setting(cfg, False)
         return cmd_serve(cfg, no_watch=args.no_watch, mode=args.mode)
 
     if args.command == "status":
@@ -790,7 +973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "pair":
         return cmd_pair(cfg, ttl=args.ttl)
     if args.command == "join":
-        return cmd_join(cfg, code=args.code, host=args.host)
+        return cmd_join(cfg, code=args.code, host=args.host, fingerprint=args.fingerprint)
     if args.command == "push":
         return cmd_push(cfg, text=args.text, file_path=args.file_path, target=args.target)
     if args.command == "pull":

@@ -515,11 +515,16 @@ class MagicClipboardHandler(BaseHTTPRequestHandler):
         raw_code = str(obj.get("code") or "")
         peer_name = str(obj.get("name") or "").strip() or None
         peer_port = obj.get("port") if isinstance(obj.get("port"), int) else None
+        peer_tls = bool(obj.get("tls"))
+        raw_peer_fp = obj.get("fingerprint")
+        peer_fingerprint = raw_peer_fp if isinstance(raw_peer_fp, str) else None
         _ok, status, payload = self.server.pairing.claim(
             raw_code,
             client_ip=self.client_address[0],
             peer_name=peer_name,
             peer_port=peer_port,
+            peer_tls=peer_tls,
+            peer_fingerprint=peer_fingerprint,
         )
         self._send_json(status, payload)
 

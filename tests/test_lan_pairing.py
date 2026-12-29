@@ -108,7 +108,7 @@ class PairingTests(unittest.TestCase):
         mgr = PairingManager(
             ensure_token=lambda: "minted-0600-token",
             device_name=lambda: "host-a",
-            on_peer_joined=lambda n, ip, port: joined.append((n, ip, port)),
+            on_peer_joined=lambda n, ip, port, tls, fp: joined.append((n, ip, port, tls, fp)),
             ttl_seconds=60.0,
             max_failures=3,
             per_ip_cooldown_s=1.0,
@@ -122,7 +122,7 @@ class PairingTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(status, 200)
         self.assertEqual(payload["token"], "minted-0600-token")
-        self.assertEqual(joined, [("phone", "192.0.2.21", 8488)])
+        self.assertEqual(joined, [("phone", "192.0.2.21", 8488, False, None)])
 
         # Replay of the same code must fail (404 no active session)
         ok2, status2, _ = mgr.claim(sess["code"], client_ip="192.0.2.21")
