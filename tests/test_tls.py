@@ -23,10 +23,12 @@ from magic_clipboard.config import (
     TLSConfigError,
     ensure_tls_cert,
     load_config,
+    load_daemon_state,
     load_peer_fingerprints,
     read_cert_fingerprint,
     save_peer_fingerprint,
     update_config_json,
+    write_daemon_state,
 )
 from magic_clipboard.lan import DiscoveredLanPeer, decode_beacon, encode_beacon
 from magic_clipboard.pairing import PairingManager
@@ -57,6 +59,7 @@ def _make_tls_server(
     token: str,
     *,
     name: str = "tls-host",
+    auth_mode: str = "token",
     on_peer_joined=None,
 ):
     ctx, fp = _server_tls_context(config_dir)
@@ -69,7 +72,7 @@ def _make_tls_server(
         fetch_peer=lambda *a, **k: None,
     )
     auth = RequestAuthenticator(
-        auth_mode="token",
+        auth_mode=auth_mode,
         token=token,
         self_name=name,
         server_bind_ip="127.0.0.1",
@@ -457,6 +460,7 @@ class TLSReviewHardeningTests(unittest.TestCase):
                         "--fingerprint", host_fp,
                     ])
                 self.assertEqual(rc, 0, out.getvalue())
+                self.assertNotIn("one way", out.getvalue().lower())
 
                 host_cfg = load_config(host_dir)
                 peer = cli._joined_peer(
@@ -493,7 +497,7 @@ class TLSReviewHardeningTests(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2.0)
 
-    def test_claim_carries_guest_tls_info_and_host_omits_token_for_http_guest(self) -> None:
+    def test_claim_carries_guest_tls_info_and_tls_host_never_sends_token_or_clip_to_http_guest(self) -> None:
         joined: list[tuple] = []
         mgr = PairingManager(
             ensure_token=lambda: "tok",
@@ -513,8 +517,8 @@ class TLSReviewHardeningTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(joined, [("guest", "192.0.2.50", 8488, True, "a" * 64)])
 
-        # PeerTransport must not attach the bearer token to an untrusted (non-TLS on TLS host) peer.
-        received: list[dict] = []
+        # Neither the bearer token nor the clip may ever reach a plain-HTTP LAN server when TLS is on.
+        received: list[tuple[str, dict, bytes]] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -522,8 +526,8 @@ class TLSReviewHardeningTests(unittest.TestCase):
 
             def do_POST(self):
                 size = int(self.headers.get("Content-Length", "0"))
-                self.rfile.read(size)
-                received.append({k.lower(): v for k, v in self.headers.items()})
+                data = self.rfile.read(size)
+                received.append(("POST", {k.lower(): v for k, v in self.headers.items()}, data))
                 body = b'{"status": "ok"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -531,59 +535,368 @@ class TLSReviewHardeningTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_GET(self):
+                received.append(("GET", {k.lower(): v for k, v in self.headers.items()}, b""))
+                self.send_response(204)
+                self.end_headers()
+
         plain_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        plain_port = plain_server.server_address[1]
         plain_thread = threading.Thread(target=plain_server.serve_forever, daemon=True)
         plain_thread.start()
         try:
-            host_cfg = Config(config_dir=Path(tempfile.mkdtemp()), tls=True)
-            peer = cli._joined_peer(
-                host_cfg, "plain-guest", "127.0.0.1", plain_server.server_address[1], False, None
-            )
-            PeerTransport(token="super-secret-token", timeout=5.0).push_clip(
-                peer, "text", "text/plain; charset=utf-8", b"hello", 1000, "host"
-            )
-            self.assertEqual(len(received), 1)
-            self.assertNotIn("authorization", received[0])
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_dir = Path(tmp)
+                # Pre-populate a stale http:// peer from before TLS was enabled.
+                update_config_json(cfg_dir, {"peers": [f"http://127.0.0.1:{plain_port}"]})
+                captured: dict = {}
+
+                class FakePairing:
+                    def __init__(self, **kwargs):
+                        captured.update(kwargs)
+
+                    def is_active(self):
+                        return False
+
+                _FakeHTTPServer.instances.clear()
+                with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer), \
+                     mock.patch.object(cli, "PairingManager", FakePairing):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                        rc = cli.main([
+                            "--config-dir", str(cfg_dir),
+                            "--port", "19337",
+                            "--token", "super-secret-token",
+                            "serve", "--tls", "--mode", "lan",
+                            "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                        ])
+                self.assertEqual(rc, 0, out.getvalue())
+                srv = _FakeHTTPServer.instances[0]
+                # Stale http:// LAN peer must not be in the active peer list.
+                self.assertFalse(
+                    any(p.base_url == f"http://127.0.0.1:{plain_port}" for p in srv.list_devices())
+                )
+                # A plain-HTTP guest joining a TLS host is skipped completely (never added to peer list).
+                captured["on_peer_joined"]("plain-guest", "127.0.0.1", plain_port, False, None)
+                self.assertFalse(
+                    any(p.base_url == f"http://127.0.0.1:{plain_port}" for p in srv.list_devices())
+                )
+                # Broadcasting and catch-up must send neither token nor clip to the plain-HTTP server.
+                srv.engine.broadcast(
+                    ClipItem("text", "text/plain; charset=utf-8", b"secret clip", 1000, "host", "h1")
+                )
+                srv.engine.catch_up()
+                self.assertEqual(received, [])
+
+                # Even a direct PeerTransport(tls=True) call refuses plain-HTTP LAN peers before connecting.
+                tls_transport = PeerTransport(token="super-secret-token", timeout=5.0, tls=True)
+                stale_peer = Peer(
+                    "stale-http", f"http://127.0.0.1:{plain_port}", "127.0.0.1", "lan", trusted=True, tls=False
+                )
+                with self.assertRaises(TLSPinError):
+                    tls_transport.push_clip(
+                        stale_peer, "text", "text/plain; charset=utf-8", b"secret clip", 1000, "host"
+                    )
+                with self.assertRaises(TLSPinError):
+                    tls_transport.fetch_latest(stale_peer)
+                self.assertEqual(received, [])
         finally:
             plain_server.shutdown()
             plain_server.server_close()
             plain_thread.join(timeout=2.0)
 
-    def test_tailscale_tls_discovery_and_unpinned_transport(self) -> None:
-        from tests.test_auth import _fake_tailscale_exec
-
-        ts = TailscaleIdentity(
-            port=8488,
-            tls=True,
-            ts_exec=_fake_tailscale_exec([]),
-            probe_peer=lambda ip, port: {"ok": True, "name": "laptop"}
-            if ip == "100.64.0.11"
-            else None,
-        )
-        peers = ts.discover_peers()
-        by_name = {p.name: p for p in peers}
-        self.assertEqual(by_name["workstation"].base_url, "https://100.64.0.10:8488")
-        self.assertEqual(by_name["laptop"].base_url, "https://100.64.0.11:8488")
-        self.assertTrue(by_name["laptop"].tls)
-        self.assertTrue(by_name["laptop"].allow_unpinned_tls)
-
-        # Tailscale peers may use HTTPS without a self-signed pin because the tailnet is trusted.
+    def test_join_over_https_replaces_old_http_peer_and_warns_without_guest_tls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            server, thread, backend, _fp = _make_tls_server(Path(tmp) / "host", "ts-token")
+            host_dir = Path(tmp) / "host"
+            guest_dir = Path(tmp) / "guest"
+            host_dir.mkdir()
+            guest_dir.mkdir()
+            token = "host-token-upgrade-0123456789"
+            server, thread, _backend, fp = _make_tls_server(host_dir, token)
             port = server.server_address[1]
             try:
-                peer = Peer(
-                    "host",
-                    f"https://127.0.0.1:{port}",
+                self._write_host_config(host_dir, port, token)
+                # Guest previously paired over plain HTTP before TLS was turned on.
+                other_peer = "https://192.0.2.99:8488"
+                update_config_json(
+                    guest_dir,
+                    {"peers": [f"http://127.0.0.1:{port}", other_peer]},
+                )
+                code, _pair_out = self._pair_code(host_dir, port)
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main([
+                        "--config-dir", str(guest_dir),
+                        "--name", "guest-laptop",
+                        "join", code,
+                        "--host", f"https://127.0.0.1:{port}",
+                        "--fingerprint", fp,
+                    ])
+                self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+                saved_cfg = json.loads((guest_dir / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_cfg["peers"], [f"https://127.0.0.1:{port}", other_peer])
+                self.assertNotIn(f"http://127.0.0.1:{port}", saved_cfg["peers"])
+                # Guest without TLS gets a clear warning about one-way sync.
+                self.assertIn("tls is not enabled", err.getvalue().lower())
+                self.assertIn("one way", err.getvalue().lower())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_host_persists_joined_tls_guest_pin_and_replaces_on_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            update_config_json(cfg_dir, {"peers": ["http://192.0.2.44:18500"]})
+            captured: dict = {}
+
+            class FakePairing:
+                def __init__(self, **kwargs):
+                    captured.update(kwargs)
+
+                def is_active(self):
+                    return False
+
+            _FakeHTTPServer.instances.clear()
+            with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer), \
+                 mock.patch.object(cli, "PairingManager", FakePairing):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main([
+                        "--config-dir", str(cfg_dir),
+                        "--port", "19336",
+                        "serve", "--tls", "--mode", "lan",
+                        "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue())
+            srv = _FakeHTTPServer.instances[0]
+            guest_fp_1 = "d" * 64
+            captured["on_peer_joined"]("guest-laptop", "192.0.2.44", 18500, True, guest_fp_1)
+            guest_url = "https://192.0.2.44:18500"
+            self.assertEqual(load_peer_fingerprints(cfg_dir)[guest_url], guest_fp_1)
+            saved = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["peers"], [guest_url])
+            self.assertNotIn("http://192.0.2.44:18500", saved["peers"])
+            peers_after_1 = [p for p in srv.list_devices() if p.base_url == guest_url]
+            self.assertEqual(len(peers_after_1), 1)
+            self.assertEqual(peers_after_1[0].cert_fingerprint, guest_fp_1)
+
+            # Re-pairing the same guest with a new cert replaces the in-memory and saved pin.
+            guest_fp_2 = "e" * 64
+            captured["on_peer_joined"]("guest-laptop", "192.0.2.44", 18500, True, guest_fp_2)
+            self.assertEqual(load_peer_fingerprints(cfg_dir)[guest_url], guest_fp_2)
+            peers_after_2 = [p for p in srv.list_devices() if p.base_url == guest_url]
+            self.assertEqual(len(peers_after_2), 1)
+            self.assertEqual(peers_after_2[0].cert_fingerprint, guest_fp_2)
+
+            # A plain-HTTP guest on a TLS host is skipped completely (neither in-memory nor persisted).
+            captured["on_peer_joined"]("plain-guest", "192.0.2.45", 18501, False, None)
+            self.assertNotIn("http://192.0.2.45:18501", load_peer_fingerprints(cfg_dir))
+            self.assertFalse(any(p.base_url == "http://192.0.2.45:18501" for p in srv.list_devices()))
+            saved = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("http://192.0.2.45:18501", saved["peers"])
+
+    def test_tailscale_tls_discovery_and_mixed_auto_mode(self) -> None:
+        from tests.test_auth import _fake_tailscale_exec
+
+        # Probe discovers both HTTPS and plain-HTTP peers regardless of local TLS setting.
+        with tempfile.TemporaryDirectory() as tmp:
+            tls_srv, tls_thread, tls_backend, tls_fp = _make_tls_server(
+                Path(tmp) / "tls", "ts-token", name="tls-node", auth_mode="both"
+            )
+            tls_port = tls_srv.server_address[1]
+
+            plain_backend = MemoryBackend()
+            plain_engine = SyncEngine(
+                backend=plain_backend,
+                device_name=lambda: "plain-node",
+                list_peers=lambda: [],
+                push_peer=lambda *a, **k: {},
+                fetch_peer=lambda *a, **k: None,
+            )
+            plain_auth = RequestAuthenticator(
+                auth_mode="both",
+                token="ts-token",
+                self_name="plain-node",
+                server_bind_ip="127.0.0.1",
+            )
+            plain_srv = MagicClipboardHTTPServer(
+                ("127.0.0.1", 0),
+                engine=plain_engine,
+                auth=plain_auth,
+                device_name=lambda: "plain-node",
+                list_devices=lambda: [],
+                is_paused=lambda: False,
+            )
+            plain_port = plain_srv.server_address[1]
+            plain_thread = threading.Thread(
+                target=plain_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            )
+            plain_thread.start()
+            try:
+                tls_probe_of_plain = TailscaleIdentity._default_probe("127.0.0.1", plain_port, tls=True)
+                self.assertIsNotNone(tls_probe_of_plain)
+                assert tls_probe_of_plain is not None
+                self.assertEqual(tls_probe_of_plain["name"], "plain-node")
+                self.assertEqual(tls_probe_of_plain["_scheme"], "http")
+
+                plain_probe_of_tls = TailscaleIdentity._default_probe("127.0.0.1", tls_port, tls=False)
+                self.assertIsNotNone(plain_probe_of_tls)
+                assert plain_probe_of_tls is not None
+                self.assertEqual(plain_probe_of_tls["name"], "tls-node")
+                self.assertEqual(plain_probe_of_tls["_scheme"], "https")
+
+                # Tailscale discover_peers assigns the actual probed scheme per peer.
+                ts = TailscaleIdentity(
+                    port=8488,
+                    tls=True,
+                    ts_exec=_fake_tailscale_exec([]),
+                    probe_peer=lambda ip, port: {"ok": True, "name": "laptop", "_scheme": "http"}
+                    if ip == "100.64.0.11"
+                    else None,
+                )
+                peers = ts.discover_peers()
+                by_name = {p.name: p for p in peers}
+                self.assertEqual(by_name["workstation"].base_url, "https://100.64.0.10:8488")
+                self.assertEqual(by_name["laptop"].base_url, "http://100.64.0.11:8488")
+                self.assertFalse(by_name["laptop"].tls)
+                self.assertTrue(by_name["laptop"].via_tailscale)
+
+                # TLS node can push to both HTTPS Tailscale peers (unpinned) and plain-HTTP Tailscale peers.
+                transport = PeerTransport(token="lan-token", timeout=5.0, tls=True)
+                ts_https_peer = Peer(
+                    "tls-node",
+                    f"https://127.0.0.1:{tls_port}",
                     "127.0.0.1",
                     "linux",
                     tls=True,
                     allow_unpinned_tls=True,
+                    via_tailscale=True,
                 )
-                PeerTransport(token="ts-token", timeout=5.0).push_clip(
-                    peer, "text", "text/plain; charset=utf-8", b"over tailnet tls", 1000, "self"
+                transport.push_clip(
+                    ts_https_peer, "text", "text/plain; charset=utf-8", b"over tailnet tls", 1000, "self"
                 )
-                self.assertEqual(backend.writes[-1].data, b"over tailnet tls")
+                self.assertEqual(tls_backend.writes[-1].data, b"over tailnet tls")
+
+                ts_http_peer = Peer(
+                    "plain-node",
+                    f"http://127.0.0.1:{plain_port}",
+                    "127.0.0.1",
+                    "linux",
+                    tls=False,
+                    via_tailscale=True,
+                )
+                transport.push_clip(
+                    ts_http_peer, "text", "text/plain; charset=utf-8", b"over tailnet http", 1001, "self"
+                )
+                self.assertEqual(plain_backend.writes[-1].data, b"over tailnet http")
+
+                # Verify cmd_serve --mode auto --tls wires allow_plain_http for verified Tailscale peers only.
+                cfg_dir = Path(tmp) / "auto-serve"
+                _FakeHTTPServer.instances.clear()
+                fake_ts_calls: list[list[str]] = []
+                with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer), \
+                     mock.patch.object(
+                         cli,
+                         "TailscaleIdentity",
+                         lambda port, tls=False: TailscaleIdentity(
+                             port=port, tls=tls, ts_exec=_fake_tailscale_exec(fake_ts_calls)
+                         ),
+                     ):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                        rc = cli.main([
+                            "--config-dir", str(cfg_dir),
+                            "--port", "19338",
+                            "serve", "--mode", "auto", "--tls",
+                            "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                        ])
+                self.assertEqual(rc, 0, out.getvalue())
+                allow_fn = _FakeHTTPServer.instances[0].allow_plain_http
+                self.assertIsNotNone(allow_fn)
+                assert allow_fn is not None
+                self.assertTrue(allow_fn("100.64.0.11"))   # same-user Tailscale peer
+                self.assertFalse(allow_fn("100.64.0.99"))  # different Tailscale user
+                self.assertFalse(allow_fn("192.0.2.50"))   # LAN IP
+                self.assertFalse(allow_fn("127.0.0.1"))    # loopback
+            finally:
+                tls_srv.shutdown()
+                tls_srv.server_close()
+                tls_thread.join(timeout=2.0)
+                plain_srv.shutdown()
+                plain_srv.server_close()
+                plain_thread.join(timeout=2.0)
+
+    def test_tls_server_accepts_plain_http_only_when_allowed_for_tailscale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, fp = _server_tls_context(Path(tmp) / "host")
+            backend = MemoryBackend()
+            engine = SyncEngine(
+                backend=backend,
+                device_name=lambda: "auto-tls-host",
+                list_peers=lambda: [],
+                push_peer=lambda *a, **k: {},
+                fetch_peer=lambda *a, **k: None,
+            )
+            token = "auto-mode-token-0123456789"
+            auth = RequestAuthenticator(
+                auth_mode="both",
+                token=token,
+                self_name="auto-tls-host",
+                server_bind_ip="127.0.0.1",
+            )
+            allow_plain = [True]
+            server = MagicClipboardHTTPServer(
+                ("127.0.0.1", 0),
+                engine=engine,
+                auth=auth,
+                device_name=lambda: "auto-tls-host",
+                list_devices=lambda: [],
+                is_paused=lambda: False,
+                ssl_context=ctx,
+                allow_plain_http=lambda _ip: allow_plain[0],
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                # Verified Tailscale peer (allowed) can probe and push over plain HTTP.
+                health = TailscaleIdentity._default_probe("127.0.0.1", port, tls=False)
+                self.assertIsNotNone(health)
+                assert health is not None
+                self.assertEqual(health["name"], "auto-tls-host")
+                self.assertEqual(health["_scheme"], "http")
+
+                PeerTransport(timeout=5.0).push_clip(
+                    Peer("auto-tls-host", f"http://127.0.0.1:{port}", "127.0.0.1", via_tailscale=True),
+                    "text",
+                    "text/plain; charset=utf-8",
+                    b"from plain tailscale peer",
+                    1000,
+                    "ts-plain",
+                )
+                self.assertEqual(backend.writes[-1].data, b"from plain tailscale peer")
+
+                # Unverified/LAN peer (not allowed) is rejected on plain HTTP, while HTTPS still works.
+                allow_plain[0] = False
+                import urllib.request
+
+                with self.assertRaises(Exception):
+                    urllib.request.urlopen(
+                        urllib.request.Request(f"http://127.0.0.1:{port}/v1/health", headers={CLIP_HEADER: "1"}),
+                        timeout=2.0,
+                    )
+
+                PeerTransport(token=token, timeout=5.0, tls=True).push_clip(
+                    Peer("auto-tls-host", f"https://127.0.0.1:{port}", "127.0.0.1", tls=True, cert_fingerprint=fp),
+                    "text",
+                    "text/plain; charset=utf-8",
+                    b"from pinned lan peer",
+                    2000,
+                    "lan-tls",
+                )
+                self.assertEqual(backend.writes[-1].data, b"from pinned lan peer")
             finally:
                 server.shutdown()
                 server.server_close()
@@ -596,6 +909,9 @@ class _FakeHTTPServer:
     def __init__(self, address, **kwargs):
         self.server_address = address
         self.ssl_context = kwargs.get("ssl_context")
+        self.engine = kwargs.get("engine")
+        self.list_devices = kwargs.get("list_devices")
+        self.allow_plain_http = kwargs.get("allow_plain_http")
         self.__class__.instances.append(self)
 
     def serve_forever(self, poll_interval=0.5):
@@ -648,10 +964,10 @@ class TLSSettingPersistenceTests(unittest.TestCase):
             raw = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
             self.assertIs(raw.get("tls"), False)
 
-    def test_saved_tls_true_is_ignored_in_tailscale_mode(self) -> None:
+    def test_saved_tls_true_is_ignored_in_tailscale_mode_without_clearing_setting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp)
-            update_config_json(cfg_dir, {"tls": True, "auth_mode": "tailscale", "bind": "127.0.0.1", "port": 19335})
+            update_config_json(cfg_dir, {"tls": True, "auth_mode": "token", "bind": "127.0.0.1", "port": 19335})
 
             class FakeTailscale:
                 self_name = "self-node"
@@ -681,8 +997,80 @@ class TLSSettingPersistenceTests(unittest.TestCase):
                     ])
             self.assertEqual(rc, 0, out.getvalue())
             self.assertIsNone(_FakeHTTPServer.instances[0].ssl_context)
+            # Saved setting must remain True so the next LAN run still uses TLS.
             raw = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
-            self.assertIs(raw.get("tls"), False)
+            self.assertIs(raw.get("tls"), True)
+            self.assertIsNone(load_daemon_state(cfg_dir))
+
+            # Next LAN run picks up the saved tls: true automatically.
+            _FakeHTTPServer.instances.clear()
+            with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main([
+                        "--config-dir", str(cfg_dir),
+                        "serve", "--mode", "lan",
+                        "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertIsNotNone(_FakeHTTPServer.instances[0].ssl_context)
+
+    def test_local_status_uses_http_for_tailscale_run_even_when_tls_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            backend = MemoryBackend()
+            engine = SyncEngine(
+                backend=backend,
+                device_name=lambda: "ts-box",
+                list_peers=lambda: [],
+                push_peer=lambda *a, **k: {},
+                fetch_peer=lambda *a, **k: None,
+            )
+            auth = RequestAuthenticator(
+                auth_mode="tailscale",
+                self_name="ts-box",
+                server_bind_ip="127.0.0.1",
+            )
+            server = MagicClipboardHTTPServer(
+                ("127.0.0.1", 0),
+                engine=engine,
+                auth=auth,
+                device_name=lambda: "ts-box",
+                list_devices=lambda: [],
+                is_paused=lambda: False,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            thread.start()
+            try:
+                # Case 1: config.json has tls=True & auth_mode=token (from LAN), but active daemon.json is tailscale/http.
+                update_config_json(cfg_dir, {"tls": True, "auth_mode": "token", "bind": "127.0.0.1", "port": port})
+                write_daemon_state(
+                    cfg_dir,
+                    scheme="http",
+                    bind="127.0.0.1",
+                    port=port,
+                    auth_mode="tailscale",
+                    tls=False,
+                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main(["--config-dir", str(cfg_dir), "status"])
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn("online (ts-box", out.getvalue())
+
+                # Case 2: no daemon.json, config.json has tls=True & auth_mode=tailscale.
+                (cfg_dir / "daemon.json").unlink()
+                update_config_json(cfg_dir, {"tls": True, "auth_mode": "tailscale", "bind": "127.0.0.1", "port": port})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main(["--config-dir", str(cfg_dir), "status"])
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertIn("online (ts-box", out.getvalue())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

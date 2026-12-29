@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import signal
 import ssl
 import sys
@@ -22,14 +23,17 @@ from . import __version__
 from .backends import detect_backend, detect_image_mime
 from .config import (
     Config,
+    clear_daemon_state,
     ensure_tls_cert,
     load_config,
+    load_daemon_state,
     load_peer_fingerprints,
     normalize_fingerprint,
     read_cert_fingerprint,
     save_peer_fingerprint,
     save_token,
     update_config_json,
+    write_daemon_state,
 )
 from .lan import LanDiscovery, detect_lan_ipv4, merge_peers_tailscale_first, scan_lan_peers
 from .pairing import PairingManager
@@ -42,6 +46,8 @@ from .transport import (
     RequestAuthenticator,
     TailscaleIdentity,
     TLSPinError,
+    is_tailscale_host,
+    is_tailscale_ip,
     normalize_peer_url,
     pinned_urlopen,
     push_taildrop_clip,
@@ -111,8 +117,60 @@ def _joined_peer(
     )
 
 
+def _peer_endpoint(raw: str, default_port: int) -> Optional[Tuple[str, int]]:
+    """Return normalized (lowercase_host, port) for a peer URL/spec, or None if invalid."""
+    try:
+        base_url, _ = normalize_peer_url(raw, default_port)
+    except ValueError:
+        return None
+    parsed = urllib.parse.urlsplit(base_url)
+    if not parsed.hostname:
+        return None
+    return parsed.hostname.lower(), parsed.port or default_port
+
+
+def _upsert_peer_url(peers: Sequence[str], new_url: str, default_port: int) -> List[str]:
+    """Insert or replace [new_url], removing any prior entry for the same host:port (e.g. old http://)."""
+    target_ep = _peer_endpoint(new_url, default_port)
+    result: List[str] = []
+    replaced = False
+    for existing in peers:
+        same = existing == new_url or (target_ep is not None and _peer_endpoint(existing, default_port) == target_ep)
+        if same:
+            if not replaced:
+                result.append(new_url)
+                replaced = True
+        else:
+            result.append(existing)
+    if not replaced:
+        result.append(new_url)
+    return result
+
+
+def _remove_peer_endpoint(peers: Sequence[str], endpoint: Tuple[str, int], default_port: int) -> List[str]:
+    """Remove any entries matching [endpoint] from [peers]."""
+    return [existing for existing in peers if _peer_endpoint(existing, default_port) != endpoint]
+
+
+def _effective_local_tls(cfg: Config) -> bool:
+    state = load_daemon_state(cfg.config_dir)
+    if state and state.get("port") == cfg.port:
+        return bool(state.get("tls"))
+    if cfg.auth_mode == "tailscale":
+        return False
+    return bool(cfg.tls)
+
+
 def _resolve_local_url(cfg: Config) -> str:
-    scheme = "https" if cfg.tls else "http"
+    state = load_daemon_state(cfg.config_dir)
+    if state and state.get("port") == cfg.port:
+        scheme = "https" if state.get("tls") else "http"
+        bind = state.get("bind")
+        if isinstance(bind, str) and bind and bind not in ("0.0.0.0", "::"):
+            host = f"[{bind}]" if ":" in bind else bind
+            return f"{scheme}://{host}:{cfg.port}"
+        return f"{scheme}://127.0.0.1:{cfg.port}"
+    scheme = "https" if _effective_local_tls(cfg) else "http"
     if cfg.bind and cfg.bind not in ("0.0.0.0", "::"):
         host = f"[{cfg.bind}]" if ":" in cfg.bind else cfg.bind
         return f"{scheme}://{host}:{cfg.port}"
@@ -127,12 +185,18 @@ def _build_static_peers(
     raw_peers: Sequence[str],
     default_port: int,
     fingerprints: Optional[Dict[str, str]] = None,
+    *,
+    tls_enabled: bool = False,
 ) -> List[Peer]:
     peers: List[Peer] = []
     pins = fingerprints or {}
     for raw in raw_peers:
         base_url, host = normalize_peer_url(raw, default_port)
         is_tls = base_url.startswith("https://")
+        ts_host = is_tailscale_host(host)
+        if tls_enabled and not is_tls and not ts_host:
+            # Never send bearer tokens or clips to stale plain-HTTP LAN peers when TLS is enabled.
+            continue
         peers.append(
             Peer(
                 name=host,
@@ -142,6 +206,8 @@ def _build_static_peers(
                 is_self=False,
                 tls=is_tls,
                 cert_fingerprint=pins.get(base_url) if is_tls else None,
+                allow_unpinned_tls=is_tls and ts_host,
+                via_tailscale=ts_host,
             )
         )
     return peers
@@ -149,7 +215,7 @@ def _build_static_peers(
 
 def _fingerprint_for_url(cfg: Config, base_url: str, *, local: bool) -> Optional[str]:
     """Resolve a pinned fingerprint from persisted pairing data or this host's own TLS cert."""
-    if local and cfg.tls:
+    if local and _effective_local_tls(cfg):
         try:
             return read_cert_fingerprint(cfg.cert_path)
         except Exception:
@@ -157,7 +223,7 @@ def _fingerprint_for_url(cfg: Config, base_url: str, *, local: bool) -> Optional
     pins = load_peer_fingerprints(cfg.config_dir)
     if base_url in pins:
         return pins[base_url]
-    if cfg.tls:
+    if _effective_local_tls(cfg):
         try:
             if base_url == _resolve_local_url(cfg):
                 return read_cert_fingerprint(cfg.cert_path)
@@ -177,10 +243,11 @@ def _api_request(
     timeout: float = 10.0,
 ) -> tuple[int, dict[str, str], bytes]:
     local = target is None
+    target_host = ""
     if target:
-        base_url, _ = normalize_peer_url(target, cfg.port)
-        if "://" not in target.strip() and base_url.startswith("http://"):
-            # A bare IP/host with a stored TLS pin means this peer uses HTTPS.
+        base_url, target_host = normalize_peer_url(target, cfg.port)
+        if base_url.startswith("http://"):
+            # A stored TLS pin for this host means it serves HTTPS; never downgrade to HTTP.
             https_base = "https://" + base_url[len("http://") :]
             if https_base in load_peer_fingerprints(cfg.config_dir):
                 base_url = https_base
@@ -192,7 +259,10 @@ def _api_request(
     url = f"{base_url}{path}"
     headers = {CLIP_HEADER: "1"}
     tok = cfg.load_token()
-    if tok:
+    send_token = bool(tok)
+    if not local and cfg.tls and base_url.startswith("http://") and not is_tailscale_host(target_host):
+        send_token = False
+    if send_token and tok:
         headers["Authorization"] = f"Bearer {tok}"
     if content_type:
         headers["Content-Type"] = content_type
@@ -223,10 +293,10 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
             cfg.bind = "0.0.0.0"
 
     if cfg.auth_mode == "tailscale" and cfg.tls:
-        # Tailscale already encrypts transport; LAN TLS must never break Tailscale HTTP peers.
-        _log("TLS is only used for LAN mode; ignoring TLS in tailscale mode")
+        # Tailscale already encrypts transport; ignore TLS for this run only without clearing
+        # the saved LAN TLS setting in config.json.
+        _log("TLS is only used for LAN mode; ignoring TLS in tailscale mode for this run")
         cfg.tls = False
-        _persist_tls_setting(cfg, False)
 
     backend = detect_backend(
         cfg.backend,
@@ -285,7 +355,20 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         cfg.peers,
         cfg.port,
         load_peer_fingerprints(cfg.config_dir),
+        tls_enabled=cfg.tls,
     )
+    if cfg.tls:
+        skipped_plain = [
+            raw
+            for raw in cfg.peers
+            if normalize_peer_url(raw, cfg.port)[0].startswith("http://")
+            and not is_tailscale_host(normalize_peer_url(raw, cfg.port)[1])
+        ]
+        if skipped_plain:
+            _log(
+                "skipping plain-HTTP LAN peer(s) while TLS is enabled "
+                f"({', '.join(skipped_plain)}); re-pair over HTTPS to resume syncing"
+            )
     dynamic_peers_lock = threading.Lock()
 
     def current_name() -> str:
@@ -303,16 +386,63 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         peer_fingerprint: Optional[str] = None,
     ) -> None:
         peer = _joined_peer(cfg, peer_name, peer_ip, peer_port, peer_tls, peer_fingerprint)
-        if not peer.trusted and cfg.tls:
-            _log(
-                f"paired guest {peer_name} ({peer_ip}) is not using TLS; "
-                "not sending bearer tokens or clips to it over HTTP"
-            )
+        endpoint = (peer_ip.lower(), peer_port)
+        if not peer.trusted:
+            if cfg.tls:
+                if not peer_tls:
+                    _log(
+                        f"paired guest {peer_name} ({peer_ip}) is not using TLS; "
+                        "not sending bearer tokens or clips to it over HTTP"
+                    )
+                else:
+                    _log(
+                        f"paired guest {peer_name} ({peer_ip}) did not provide a valid TLS fingerprint; "
+                        "skipping peer"
+                    )
+            with dynamic_peers_lock:
+                dynamic_peers[:] = [
+                    existing
+                    for existing in dynamic_peers
+                    if _peer_endpoint(existing.base_url, cfg.port) != endpoint
+                ]
+            if cfg.tls:
+                updated_peers = _remove_peer_endpoint(cfg.peers, endpoint, cfg.port)
+                if updated_peers != cfg.peers:
+                    cfg.peers[:] = updated_peers
+                    try:
+                        update_config_json(cfg.config_dir, {"peers": list(cfg.peers)})
+                    except OSError as exc:
+                        _log(f"could not update persisted peers in config: {exc}")
+            return
         with dynamic_peers_lock:
-            if not any(p.base_url == peer.base_url for p in dynamic_peers):
-                dynamic_peers.append(peer)
+            replaced = False
+            updated_dynamic: List[Peer] = []
+            for existing in dynamic_peers:
+                if _peer_endpoint(existing.base_url, cfg.port) == endpoint:
+                    if not replaced:
+                        updated_dynamic.append(peer)
+                        replaced = True
+                else:
+                    updated_dynamic.append(existing)
+            if not replaced:
+                updated_dynamic.append(peer)
+            dynamic_peers[:] = updated_dynamic
+        # Remember the paired guest so the host can still reach it (over its pinned TLS
+        # identity when applicable) after a restart.
+        if peer.tls and peer.cert_fingerprint:
+            try:
+                save_peer_fingerprint(cfg.config_dir, peer.base_url, peer.cert_fingerprint)
+            except (OSError, ValueError) as exc:
+                _log(f"could not persist TLS pin for paired guest {peer_name}: {exc}")
+        updated_peers = _upsert_peer_url(cfg.peers, peer.base_url, cfg.port)
+        if updated_peers != cfg.peers:
+            cfg.peers[:] = updated_peers
+            try:
+                update_config_json(cfg.config_dir, {"peers": list(cfg.peers)})
+            except OSError as exc:
+                _log(f"could not persist paired guest {peer_name} in config: {exc}")
 
-    transport = PeerTransport(token=token)
+    transport = PeerTransport(token=token, tls=cfg.tls)
     auth = RequestAuthenticator(
         auth_mode=cfg.auth_mode,
         token=token,
@@ -408,6 +538,16 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         log=_log,
     )
 
+    allow_plain_http = None
+    if cfg.tls and ts_identity is not None:
+        def _allow_tailnet_plain_http(client_ip: str) -> bool:
+            if not is_tailscale_ip(client_ip):
+                return False
+            ok, _name, _os = ts_identity.verify_peer(client_ip)
+            return ok
+
+        allow_plain_http = _allow_tailnet_plain_http
+
     server = MagicClipboardHTTPServer(
         (bind_ip, cfg.port),
         engine=engine,
@@ -417,6 +557,7 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         is_paused=cfg.is_paused,
         pairing=pairing,
         ssl_context=ssl_context,
+        allow_plain_http=allow_plain_http,
         log=_log,
     )
 
@@ -441,14 +582,31 @@ def cmd_serve(cfg: Config, *, no_watch: bool = False, mode: Optional[str] = None
         signal.signal(signal.SIGTERM, _shutdown)
 
     listen_scheme = "https" if cfg.tls else "http"
+    listen_port = (
+        int(server.server_address[1])
+        if isinstance(server.server_address, tuple) and len(server.server_address) >= 2 and server.server_address[1]
+        else cfg.port
+    )
+    try:
+        write_daemon_state(
+            cfg.config_dir,
+            scheme=listen_scheme,
+            bind=bind_ip,
+            port=listen_port,
+            auth_mode=cfg.auth_mode,
+            tls=cfg.tls,
+        )
+    except (OSError, ValueError):
+        pass
     _log(
-        f"listening on {listen_scheme}://{bind_ip}:{cfg.port} "
+        f"listening on {listen_scheme}://{bind_ip}:{listen_port} "
         f"(device={current_name()}, auth={cfg.auth_mode}, backend={backend.name}, "
         f"lan_discovery={'on' if lan_disc else 'off'})"
     )
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
+        clear_daemon_state(cfg.config_dir, pid=os.getpid())
         if watcher:
             watcher.stop()
         if lan_disc:
@@ -518,12 +676,12 @@ def cmd_pair(cfg: Config, *, ttl: int) -> int:
     info = json.loads(body.decode("utf-8"))
     code = info["code"]
     lan_ip = detect_lan_ipv4() or "127.0.0.1"
-    host_scheme = "https" if cfg.tls else "http"
+    host_fp = normalize_fingerprint(info.get("fingerprint"))
+    host_scheme = "https" if (host_fp or _effective_local_tls(cfg)) else "http"
     host_url = f"{host_scheme}://{lan_ip}:{cfg.port}"
     print(f"One-time pairing code:  {code}  (expires in {info['expires_in']}s, single-use)")
     print("On the other device on the same Wi-Fi, run:")
     if host_scheme == "https":
-        host_fp = normalize_fingerprint(info.get("fingerprint"))
         if not host_fp:
             try:
                 host_fp = read_cert_fingerprint(cfg.cert_path)
@@ -764,9 +922,7 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str], fingerprint: Option
         save_peer_fingerprint(cfg.config_dir, target_url, pinned_fp)
 
     tok_path = save_token(cfg.config_dir, str(payload["token"]))
-    peers = list(cfg.peers)
-    if target_url not in peers:
-        peers.append(target_url)
+    peers = _upsert_peer_url(cfg.peers, target_url, cfg.port)
     auth_mode = "both" if cfg.auth_mode in ("tailscale", "both") else "token"
     cfg_path = update_config_json(cfg.config_dir, {"auth_mode": auth_mode, "peers": peers, "lan_discovery": True})
     print(f"Paired with {payload.get('device', target_url)} ({target_url})")
@@ -774,6 +930,14 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str], fingerprint: Option
     if pinned_fp:
         print(f"Pinned SHA-256 fingerprint -> {pinned_fp}")
     print(f"Updated config -> {cfg_path} (auth_mode={auth_mode})")
+    if target_url.startswith("https://") and not peer_tls:
+        print(
+            "Warning: TLS is not enabled on this device, so the host will not push clips back "
+            "over plain HTTP (sync will only work one way).\n"
+            "Turn on TLS first (e.g. `magic-clipboard serve --mode lan --tls` or `--mode auto --tls`) "
+            "and run `magic-clipboard join` again for two-way sync.",
+            file=sys.stderr,
+        )
     return 0
 
 

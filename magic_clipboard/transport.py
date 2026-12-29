@@ -48,6 +48,7 @@ class Peer:
     # Tailscale already authenticates/encrypts transport, so HTTPS to a Tailscale peer may rely on
     # the tailnet instead of a pinned self-signed certificate.
     allow_unpinned_tls: bool = False
+    via_tailscale: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -74,11 +75,34 @@ def short_name(dns_name: Optional[str]) -> str:
     return (dns_name or "").strip().rstrip(".").split(".")[0]
 
 
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
 def is_loopback(address: str) -> bool:
     try:
         return ipaddress.ip_address(address).is_loopback
     except ValueError:
         return address in ("127.0.0.1", "::1", "localhost")
+
+
+def is_tailscale_ip(address: str) -> bool:
+    """Return True if [address] is a Tailscale CGNAT IPv4 or Tailscale IPv6 address."""
+    try:
+        ip = ipaddress.ip_address((address or "").strip())
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _TAILSCALE_IPV4_NET
+    return ip in _TAILSCALE_IPV6_NET
+
+
+def is_tailscale_host(host: str) -> bool:
+    """Return True if [host] is a Tailscale IP or *.ts.net MagicDNS hostname."""
+    cleaned = (host or "").strip().rstrip(".").lower()
+    if not cleaned:
+        return False
+    return is_tailscale_ip(cleaned) or cleaned.endswith(".ts.net")
 
 
 def is_safe_host_header(host: Optional[str]) -> bool:
@@ -351,25 +375,51 @@ class TailscaleIdentity:
         return any(address in (p.get("TailscaleIPs") or []) and p.get("Online") is False for p in peers)
 
     @staticmethod
-    def _default_probe(ip: str, port: int, *, tls: bool = False) -> Optional[dict]:
-        scheme = "https" if tls else "http"
+    def _probe_scheme(ip: str, port: int, scheme: str) -> Tuple[Optional[dict], bool]:
+        """Probe one scheme. Returns (health_dict_or_None, should_try_other_scheme)."""
         url = f"{scheme}://{ip}:{port}/v1/health"
         req = urllib.request.Request(url, headers={CLIP_HEADER: "1"})
         try:
-            if tls:
+            if scheme == "https":
                 # Over Tailscale the tailnet already authenticates the peer; self-signed certs
                 # cannot be verified by a public CA, so use the tailnet trust boundary.
                 with urllib.request.urlopen(
                     req, timeout=2.0, context=_insecure_client_context()
                 ) as resp:
                     if resp.status == 200:
-                        return json.loads(resp.read().decode("utf-8"))
+                        return json.loads(resp.read().decode("utf-8")), False
             else:
                 with urllib.request.urlopen(req, timeout=2.0) as resp:
                     if resp.status == 200:
-                        return json.loads(resp.read().decode("utf-8"))
+                        return json.loads(resp.read().decode("utf-8")), False
+            return None, True
+        except urllib.error.HTTPError as err:
+            try:
+                err.close()
+            except Exception:
+                pass
+            return None, True
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            if isinstance(reason, (ConnectionRefusedError, TimeoutError, socket.timeout)):
+                return None, False
+            return None, True
+        except (ConnectionRefusedError, TimeoutError, socket.timeout):
+            return None, False
         except Exception:
-            return None
+            return None, True
+
+    @staticmethod
+    def _default_probe(ip: str, port: int, *, tls: bool = False) -> Optional[dict]:
+        schemes = ("https", "http") if tls else ("http", "https")
+        for scheme in schemes:
+            info, try_next = TailscaleIdentity._probe_scheme(ip, port, scheme)
+            if info is not None and isinstance(info, dict):
+                result = dict(info)
+                result.setdefault("_scheme", scheme)
+                return result
+            if not try_next:
+                break
         return None
 
     def discover_peers(self, force: bool = False) -> List[Peer]:
@@ -411,15 +461,19 @@ class TailscaleIdentity:
             if not info:
                 return None
             resolved_name = info.get("name") or name
-            scheme = "https" if self.tls else "http"
+            peer_scheme = info.get("_scheme")
+            if peer_scheme not in ("http", "https"):
+                peer_scheme = "https" if self.tls else "http"
+            peer_tls = peer_scheme == "https"
             return Peer(
                 name=resolved_name,
-                base_url=f"{scheme}://{ip}:{self.port}",
+                base_url=f"{peer_scheme}://{ip}:{self.port}",
                 address=ip,
                 os=os_name,
                 is_self=False,
-                tls=self.tls,
-                allow_unpinned_tls=self.tls,
+                tls=peer_tls,
+                allow_unpinned_tls=peer_tls,
+                via_tailscale=True,
             )
 
         others: List[Peer] = []
@@ -440,6 +494,7 @@ class TailscaleIdentity:
                 is_self=True,
                 tls=self.tls,
                 allow_unpinned_tls=self.tls,
+                via_tailscale=True,
             ),
             *others,
         ]
@@ -733,9 +788,32 @@ def pinned_urlopen(
 class PeerTransport:
     """HTTP client helpers for pushing and pulling clips between Magic Clipboard peers."""
 
-    def __init__(self, token: Optional[str] = None, timeout: float = 10.0) -> None:
+    def __init__(self, token: Optional[str] = None, timeout: float = 10.0, *, tls: bool = False) -> None:
         self.token = token
         self.timeout = timeout
+        self.tls = tls
+
+    def _is_tailscale_peer(self, peer: Peer) -> bool:
+        if getattr(peer, "via_tailscale", False):
+            return True
+        parsed = urllib.parse.urlsplit(peer.base_url)
+        host = parsed.hostname or peer.address
+        return is_tailscale_host(host)
+
+    def _check_transport_policy(self, peer: Peer) -> None:
+        if self.tls and not peer.base_url.lower().startswith("https://") and not self._is_tailscale_peer(peer):
+            raise TLSPinError(
+                f"refusing to contact plain HTTP LAN peer {peer.base_url} while TLS is enabled"
+            )
+
+    def _should_send_token(self, peer: Peer) -> bool:
+        if not bool(getattr(peer, "trusted", True)):
+            return False
+        if self.tls and not peer.base_url.lower().startswith("https://"):
+            # Never send the LAN bearer token over plain HTTP when TLS is enabled
+            # (Tailscale peers authenticate via tailscale whois instead).
+            return False
+        return True
 
     def _headers(self, extra: Optional[Dict[str, str]] = None, *, include_token: bool = True) -> Dict[str, str]:
         headers = {CLIP_HEADER: "1"}
@@ -746,6 +824,7 @@ class PeerTransport:
         return headers
 
     def push_clip(self, peer: Peer, kind: str, mime: str, data: bytes, at_ms: int, origin: str) -> dict:
+        self._check_transport_policy(peer)
         query = urllib.parse.urlencode({"kind": kind, "at": str(at_ms)})
         url = f"{peer.base_url}/v1/clip?{query}"
         headers = self._headers(
@@ -753,7 +832,7 @@ class PeerTransport:
                 "Content-Type": mime,
                 "X-Clip-Device": origin,
             },
-            include_token=bool(getattr(peer, "trusted", True)),
+            include_token=self._should_send_token(peer),
         )
         # A socket timeout covers one whole sendall(), so a body sent in one piece must finish within
         # it however large it is. Sent in chunks, the timeout means "no progress" instead.
@@ -771,11 +850,12 @@ class PeerTransport:
             return json.loads(raw.decode("utf-8")) if raw else {}
 
     def fetch_latest(self, peer: Peer) -> Optional[dict]:
+        self._check_transport_policy(peer)
         url = f"{peer.base_url}/v1/clip/latest"
         req = urllib.request.Request(
             url,
             method="GET",
-            headers=self._headers(include_token=bool(getattr(peer, "trusted", True))),
+            headers=self._headers(include_token=self._should_send_token(peer)),
         )
         with pinned_urlopen(
             req,

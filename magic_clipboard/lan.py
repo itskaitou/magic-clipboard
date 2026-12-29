@@ -282,12 +282,13 @@ class LanDiscovery:
         self._send_sock = send
 
     def send_once(self) -> None:
-        if self._send_sock is None:
+        sock = self._send_sock
+        if sock is None:
             return
         packet = self.build_beacon()
         for dest in ((self._group, self._discovery_port), ("255.255.255.255", self._discovery_port)):
             try:
-                self._send_sock.sendto(packet, dest)
+                sock.sendto(packet, dest)
             except OSError:
                 pass
 

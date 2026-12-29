@@ -112,6 +112,10 @@ class Config:
         return self.config_dir / "fingerprints.json"
 
     @property
+    def daemon_state_path(self) -> Path:
+        return self.config_dir / "daemon.json"
+
+    @property
     def hold_path(self) -> Path:
         return self.config_dir / "hold"
 
@@ -510,3 +514,92 @@ def save_peer_fingerprint(config_dir: Path, peer_url: str, fingerprint: str) -> 
         raise ValueError("fingerprints file must not be a symlink")
     _write_private(path, json.dumps(fingerprints, indent=2, sort_keys=True) + "\n")
     return path
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            # ERROR_ACCESS_DENIED (5) means the process exists.
+            return kernel32.GetLastError() == 5
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def write_daemon_state(
+    config_dir: Path,
+    *,
+    scheme: str,
+    bind: str,
+    port: int,
+    auth_mode: str,
+    tls: bool,
+) -> Path:
+    """Record the active local daemon's listen scheme/address for local CLI commands."""
+    config_dir = Path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    path = config_dir / "daemon.json"
+    if path.is_symlink():
+        raise ValueError("daemon state file must not be a symlink")
+    payload = {
+        "pid": os.getpid(),
+        "scheme": scheme,
+        "bind": bind,
+        "port": int(port),
+        "auth_mode": auth_mode,
+        "tls": bool(tls),
+    }
+    _write_private(path, json.dumps(payload, indent=2) + "\n")
+    return path
+
+
+def load_daemon_state(config_dir: Path) -> Optional[dict]:
+    """Return the active local daemon state if recorded and its PID is still alive."""
+    path = Path(config_dir) / "daemon.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    if not isinstance(pid, int) or not _pid_is_alive(pid):
+        return None
+    return raw
+
+
+def clear_daemon_state(config_dir: Path, *, pid: Optional[int] = None) -> None:
+    """Remove daemon.json on clean shutdown (only if owned by [pid] when specified)."""
+    path = Path(config_dir) / "daemon.json"
+    if pid is not None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("pid") != pid:
+                return
+        except (OSError, ValueError):
+            pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
