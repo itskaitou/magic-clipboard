@@ -4,6 +4,8 @@ All notable updates to The Magic Clipboard are documented here.
 
 ## Unreleased
 
+- **`magic-clipboard push` works on the computer running a Wi-Fi server:** with `serve --mode lan` and a saved token, pushing to your own server failed with HTTP 403 "restricted to the local machine". Other devices are still refused.
+
 ## v0.1.1 (2026-12-28)
 
 ### Security & Hardening

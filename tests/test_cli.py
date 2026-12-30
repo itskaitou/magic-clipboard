@@ -7,8 +7,10 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from magic_clipboard.cli import main as cli_main
+from magic_clipboard.server import MagicClipboardHandler
 from tests.test_server_e2e import _LoopbackPeerNode
 
 
@@ -52,6 +54,37 @@ class TestCLI(unittest.TestCase):
         code, tok2, _ = self._run_cli("token", "--rotate")
         self.assertEqual(code, 0)
         self.assertNotEqual(tok1, tok2.strip())
+
+    def test_push_to_own_wifi_server_with_token(self) -> None:
+        # `serve --mode lan` listens on every address, so the server's own address never equals the caller's.
+        node = _LoopbackPeerNode("wifi-node", self.token, bind="0.0.0.0")
+        node.start(watch=False)
+        self.addCleanup(node.stop)
+        args = ("--auth", "token", "--bind", "0.0.0.0", "--port", str(node.port), "--token", self.token, "push", "--text")
+
+        code, out, err = self._run_cli(*args, "hello wifi")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Pushed text", out)
+        self.assertEqual(node.backend.writes[-1].data, b"hello wifi")
+
+        # `push` may reach the server on one of this computer's other addresses, such as its Tailscale one.
+        with mock.patch("magic_clipboard.server.is_loopback", return_value=False):
+            code, _, err = self._run_cli(*args, "own address")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(node.backend.writes[-1].data, b"own address")
+
+        # Another device is still refused, even with the right token.
+        real_setup = MagicClipboardHandler.setup
+
+        def setup_from_elsewhere(handler: MagicClipboardHandler) -> None:
+            real_setup(handler)
+            handler.client_address = ("192.0.2.7", 50000)
+
+        with mock.patch.object(MagicClipboardHandler, "setup", setup_from_elsewhere):
+            code, _, err = self._run_cli(*args, "from elsewhere")
+        self.assertEqual(code, 1)
+        self.assertIn("restricted to the local machine", err)
+        self.assertEqual(len(node.backend.writes), 2)
 
     def test_status_devices_push_and_pull(self) -> None:
         target = self.node.base_url

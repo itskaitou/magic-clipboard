@@ -39,7 +39,7 @@ def _http_call(
 class _LoopbackPeerNode:
     """Self-contained live HTTP + Watcher node on an ephemeral 127.0.0.1 port."""
 
-    def __init__(self, name: str, token: str, max_bytes: int = 1024 * 1024) -> None:
+    def __init__(self, name: str, token: str, max_bytes: int = 1024 * 1024, bind: str = "127.0.0.1") -> None:
         self.name = name
         self.token = token
         self.backend = MemoryBackend()
@@ -55,9 +55,9 @@ class _LoopbackPeerNode:
             is_paused=lambda: self.paused,
             max_bytes=max_bytes,
         )
-        self.auth = RequestAuthenticator(auth_mode="token", token=token, self_name=name)
+        self.auth = RequestAuthenticator(auth_mode="token", token=token, self_name=name, server_bind_ip=bind)
         self.server = MagicClipboardHTTPServer(
-            ("127.0.0.1", 0),
+            (bind, 0),
             engine=self.engine,
             auth=self.auth,
             device_name=lambda: self.name,

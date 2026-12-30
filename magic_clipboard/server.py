@@ -288,7 +288,10 @@ class MagicClipboardHandler(BaseHTTPRequestHandler):
         return "application/json" in accept
 
     def _is_local_caller(self) -> bool:
-        return is_loopback(self.client_address[0]) or self.client_address[0] == self.server.server_address[0]
+        # A connection from this computer to one of its own addresses has that address at both ends.
+        # The server's own address is no guide: it is 0.0.0.0 in Wi-Fi mode.
+        client = self.client_address[0]
+        return is_loopback(client) or client == self.connection.getsockname()[0]
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
@@ -454,7 +457,8 @@ class MagicClipboardHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/clip/local":
-            if auth.via != "loopback" and self.client_address[0] != self.server.server_address[0]:
+            # Judge by address: the CLI sends its token even to its own server, so auth.via says "token".
+            if not self._is_local_caller():
                 self._send_json(403, {"error": "/v1/clip/local is restricted to the local machine"})
                 return
             try:
