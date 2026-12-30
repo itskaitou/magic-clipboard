@@ -44,6 +44,27 @@ magic-clipboard serve --mode lan
 
 The code works once and runs out after three minutes.
 
+### Optional TLS
+
+To encrypt shared Wi-Fi traffic, start both devices with `--tls`:
+
+```bash
+magic-clipboard serve --mode lan --tls     # or --mode auto --tls
+magic-clipboard pair                       # prints the code and --fingerprint
+```
+
+On the other device (also running with `--tls` for two-way sync), run the join command `pair` prints:
+
+```bash
+magic-clipboard join 482-915 --host https://<LAN-IP>:8488 --fingerprint <sha256>
+```
+
+If `serve` is already running on the second device, restart it after `join` so it loads the new token and peer pin; a running `serve` only reads them at startup. If it is not running yet, start it with `magic-clipboard serve --mode lan --tls` (or `--mode auto --tls`) after `join`.
+
+Each device generates a self-signed certificate and pins the other's SHA-256 `--fingerprint`. The `--tls` setting is saved in `config.json` (and ignored for `--mode tailscale`, which is already encrypted). Pass `--no-tls` to turn it back off.
+
+When TLS is on, clients using plain HTTP over Wi-Fi (including previously paired `http://` peers and scripts or Shortcuts that talk plain HTTP) stop working until they switch to HTTPS or you turn TLS off with `--no-tls`.
+
 ## Use
 
 Copy and paste as you always do. The rest is there when you want it:
@@ -84,7 +105,7 @@ A phone only has to reach one of your computers, which passes the clip on to the
 
 - Clips stay in memory. They are never written to disk by Magic Clipboard, and its log has sizes and device names, never what you copied.
 - On Tailscale, only devices signed in as you are let in, and Tailscale encrypts what is sent.
-- On shared Wi-Fi, devices need the token they got when pairing, but clips travel as plain HTTP. Use it on a network you trust.
+- On shared Wi-Fi, devices need the token they got when pairing. Clips travel as plain HTTP unless you enable `--tls`, so use plain HTTP only on a network you trust.
 - Pictures arrive as PNG or JPEG, up to 16 MB. Copied files are not sent.
 - A laptop that was asleep picks up the latest clip when it wakes.
 - Websites cannot reach it. Requests from a browser page are turned away.

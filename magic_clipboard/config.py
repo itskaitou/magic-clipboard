@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 import dataclasses
+import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import socket
 import stat
+import subprocess
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 DEFAULT_PORT = 8488
 DEFAULT_MAX_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -68,6 +73,8 @@ class Config:
     # Shared Wi-Fi / LAN discovery settings
     lan_discovery: bool = True
     discovery_port: int = 8489
+    # Optional TLS for LAN mode (auto-generates a self-signed cert)
+    tls: bool = False
     # None = auto (allow over encrypted Tailscale, skip over plain-HTTP Wi-Fi)
     skip_passwords: Optional[bool] = None
 
@@ -87,6 +94,26 @@ class Config:
     @property
     def pause_path(self) -> Path:
         return self.config_dir / "paused"
+
+    @property
+    def cert_path(self) -> Path:
+        return self.config_dir / "server.crt"
+
+    @property
+    def key_path(self) -> Path:
+        return self.config_dir / "server.key"
+
+    @property
+    def fingerprint_path(self) -> Path:
+        return self.config_dir / "server.fingerprint"
+
+    @property
+    def fingerprints_path(self) -> Path:
+        return self.config_dir / "fingerprints.json"
+
+    @property
+    def daemon_state_path(self) -> Path:
+        return self.config_dir / "daemon.json"
 
     @property
     def hold_path(self) -> Path:
@@ -199,6 +226,8 @@ def load_config(config_dir: Optional[Path] = None) -> Config:
                 cfg.discovery_port = raw["discovery_port"]
             if isinstance(raw.get("skip_passwords"), bool):
                 cfg.skip_passwords = raw["skip_passwords"]
+            if isinstance(raw.get("tls"), bool):
+                cfg.tls = raw["tls"]
 
     if os.environ.get("MAGIC_CLIPBOARD_PORT"):
         try:
@@ -282,3 +311,295 @@ def update_config_json(config_dir: Path, updates: dict) -> Path:
     existing.update(updates)
     path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
     return path
+class TLSConfigError(RuntimeError):
+    """Raised when a TLS certificate cannot be loaded or generated."""
+
+
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+_PEM_CERT_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s*(.*?)\s*-----END CERTIFICATE-----",
+    re.DOTALL,
+)
+
+
+def normalize_fingerprint(value: object) -> Optional[str]:
+    """Return a lowercase SHA-256 hex fingerprint, or None if invalid."""
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"[\s:]+", "", value).strip().lower()
+    return cleaned if _FINGERPRINT_RE.fullmatch(cleaned) else None
+
+
+def read_cert_fingerprint(cert_path: Path) -> str:
+    """Compute SHA-256 of a PEM certificate's DER bytes using only the stdlib."""
+    text = Path(cert_path).read_text(encoding="utf-8")
+    match = _PEM_CERT_RE.search(text)
+    if not match:
+        raise TLSConfigError(f"invalid PEM certificate: {cert_path}")
+    try:
+        der = base64.b64decode("".join(match.group(1).split()), validate=True)
+    except ValueError as exc:
+        raise TLSConfigError(f"invalid PEM certificate: {cert_path}") from exc
+    if not der:
+        raise TLSConfigError(f"empty PEM certificate: {cert_path}")
+    return hashlib.sha256(der).hexdigest()
+
+
+def _write_private(path: Path, text: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    finally:
+        try:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+
+
+def _generate_cert_with_cryptography(cert_path: Path, key_path: Path) -> bool:
+    """Generate a self-signed cert using the optional cryptography package, if installed."""
+    try:
+        import datetime
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+    except Exception:
+        return False
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "magic-clipboard")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=3650))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("localhost")]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    key_bytes = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
+    _write_private(key_path, key_bytes.decode("ascii"))
+    cert_path.write_text(cert_bytes.decode("ascii"), encoding="utf-8")
+    return True
+
+
+def _generate_cert_with_openssl(cert_path: Path, key_path: Path) -> None:
+    """Generate a self-signed cert with the OpenSSL CLI; raise TLSConfigError if unavailable."""
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise TLSConfigError(
+            "Cannot generate TLS certificate: OpenSSL CLI ('openssl') was not found on PATH "
+            "and the optional 'cryptography' package is not installed. "
+            "Install OpenSSL, or run `pip install cryptography`, then retry."
+        )
+    try:
+        proc = subprocess.run(
+            [
+                openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path), "-out", str(cert_path),
+                "-days", "3650", "-subj", "/CN=magic-clipboard",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        suffix = f": {detail}" if detail else ""
+        raise TLSConfigError(f"OpenSSL failed to generate TLS certificate{suffix}") from exc
+    except OSError as exc:
+        raise TLSConfigError(f"Could not run OpenSSL to generate TLS certificate: {exc}") from exc
+    try:
+        os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
+def ensure_tls_cert(config_dir: Path) -> tuple[Path, Path, str]:
+    """Return (cert_path, key_path, sha256 fingerprint), generating a self-signed cert if needed."""
+    config_dir = Path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    cert_path = config_dir / "server.crt"
+    key_path = config_dir / "server.key"
+    fp_path = config_dir / "server.fingerprint"
+    if cert_path.exists() and key_path.exists():
+        fp = read_cert_fingerprint(cert_path)
+        if not fp_path.exists() or fp_path.read_text(encoding="utf-8").strip() != fp:
+            _write_private(fp_path, fp + "\n")
+        try:
+            os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        return cert_path, key_path, fp
+    # Avoid leaving one half of an existing pair around.
+    for path in (cert_path, key_path, fp_path):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    try:
+        generated = _generate_cert_with_cryptography(cert_path, key_path)
+        if not generated:
+            _generate_cert_with_openssl(cert_path, key_path)
+        fp = read_cert_fingerprint(cert_path)
+    except Exception:
+        for path in (cert_path, key_path, fp_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+    try:
+        os.chmod(key_path, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+    _write_private(fp_path, fp + "\n")
+    return cert_path, key_path, fp
+
+
+def load_peer_fingerprints(config_dir: Path) -> Dict[str, str]:
+    """Load persisted pinned TLS fingerprints from fingerprints.json (URL -> SHA-256)."""
+    path = Path(config_dir) / "fingerprints.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: Dict[str, str] = {}
+    for url, fp in raw.items():
+        if not isinstance(url, str) or not url.strip():
+            continue
+        norm_fp = normalize_fingerprint(fp)
+        if norm_fp:
+            result[url.strip().rstrip("/")] = norm_fp
+    return result
+
+
+def save_peer_fingerprint(config_dir: Path, peer_url: str, fingerprint: str) -> Path:
+    """Merge a pinned peer fingerprint into fingerprints.json without dropping other peers."""
+    norm_fp = normalize_fingerprint(fingerprint)
+    if not norm_fp:
+        raise ValueError("invalid TLS certificate fingerprint")
+    config_dir = Path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    fingerprints = load_peer_fingerprints(config_dir)
+    fingerprints[peer_url.strip().rstrip("/")] = norm_fp
+    path = config_dir / "fingerprints.json"
+    if path.is_symlink():
+        raise ValueError("fingerprints file must not be a symlink")
+    _write_private(path, json.dumps(fingerprints, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            # ERROR_ACCESS_DENIED (5) means the process exists.
+            return kernel32.GetLastError() == 5
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def write_daemon_state(
+    config_dir: Path,
+    *,
+    scheme: str,
+    bind: str,
+    port: int,
+    auth_mode: str,
+    tls: bool,
+) -> Path:
+    """Record the active local daemon's listen scheme/address for local CLI commands."""
+    config_dir = Path(config_dir)
+    config_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(config_dir, 0o700)
+    except OSError:
+        pass
+    path = config_dir / "daemon.json"
+    if path.is_symlink():
+        raise ValueError("daemon state file must not be a symlink")
+    payload = {
+        "pid": os.getpid(),
+        "scheme": scheme,
+        "bind": bind,
+        "port": int(port),
+        "auth_mode": auth_mode,
+        "tls": bool(tls),
+    }
+    _write_private(path, json.dumps(payload, indent=2) + "\n")
+    return path
+
+
+def load_daemon_state(config_dir: Path) -> Optional[dict]:
+    """Return the active local daemon state if recorded and its PID is still alive."""
+    path = Path(config_dir) / "daemon.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    if not isinstance(pid, int) or not _pid_is_alive(pid):
+        return None
+    return raw
+
+
+def clear_daemon_state(config_dir: Path, *, pid: Optional[int] = None) -> None:
+    """Remove daemon.json on clean shutdown (only if owned by [pid] when specified)."""
+    path = Path(config_dir) / "daemon.json"
+    if pid is not None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("pid") != pid:
+                return
+        except (OSError, ValueError):
+            pass
+    try:
+        path.unlink()
+    except OSError:
+        pass

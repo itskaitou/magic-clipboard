@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
 
+from .config import normalize_fingerprint
+
 DEFAULT_PAIR_TTL = 180.0
 MAX_FAILED_ATTEMPTS = 5
 PER_IP_COOLDOWN_S = 1.0
@@ -52,7 +54,8 @@ class PairingManager:
         *,
         ensure_token: Callable[[], str],
         device_name: Callable[[], str],
-        on_peer_joined: Optional[Callable[[str, str, int], None]] = None,
+        cert_fingerprint: Optional[Callable[[], Optional[str]]] = None,
+        on_peer_joined: Optional[Callable[[str, str, int, bool, Optional[str]], None]] = None,
         ttl_seconds: float = DEFAULT_PAIR_TTL,
         max_failures: int = MAX_FAILED_ATTEMPTS,
         per_ip_cooldown_s: float = PER_IP_COOLDOWN_S,
@@ -61,6 +64,7 @@ class PairingManager:
     ) -> None:
         self._ensure_token = ensure_token
         self._device_name = device_name
+        self._cert_fingerprint = cert_fingerprint
         self._on_peer_joined = on_peer_joined
         self._ttl_seconds = ttl_seconds
         self._max_failures = max_failures
@@ -100,6 +104,7 @@ class PairingManager:
             "expires_in": int(ttl),
             "expires_at": int((ts + ttl) * 1000),
             "device": self._device_name(),
+            "fingerprint": (self._cert_fingerprint() if self._cert_fingerprint else None),
         }
 
     def cancel(self) -> None:
@@ -113,6 +118,8 @@ class PairingManager:
         client_ip: str,
         peer_name: Optional[str] = None,
         peer_port: Optional[int] = None,
+        peer_tls: bool = False,
+        peer_fingerprint: Optional[str] = None,
     ) -> Tuple[bool, int, dict]:
         """Validate a 1-time code and return (ok, http_status, json_payload)."""
         ts = self._now()
@@ -155,9 +162,10 @@ class PairingManager:
 
         token = self._ensure_token()
         clean_peer = (peer_name or client_ip).strip()[:64] or client_ip
+        clean_fp = normalize_fingerprint(peer_fingerprint) if peer_tls else None
         if self._on_peer_joined and peer_port and 1 <= peer_port <= 65535:
             try:
-                self._on_peer_joined(clean_peer, client_ip, peer_port)
+                self._on_peer_joined(clean_peer, client_ip, peer_port, bool(peer_tls), clean_fp)
             except Exception:
                 pass
         self._log(f"pairing succeeded with {clean_peer} ({client_ip})")
@@ -168,5 +176,6 @@ class PairingManager:
                 "status": "paired",
                 "token": token,
                 "device": self._device_name(),
+                "fingerprint": (self._cert_fingerprint() if self._cert_fingerprint else None),
             },
         )

@@ -6,6 +6,8 @@ import base64
 import errno
 import json
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -129,6 +131,8 @@ class MagicClipboardHTTPServer(ThreadingHTTPServer):
         is_paused: Callable[[], bool],
         *,
         pairing: Optional[PairingManager] = None,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        allow_plain_http: Optional[Callable[[str], bool]] = None,
         log: Callable[[str], None] = lambda _msg: None,
     ) -> None:
         self.engine = engine
@@ -137,8 +141,59 @@ class MagicClipboardHTTPServer(ThreadingHTTPServer):
         self.list_devices = list_devices
         self.is_paused = is_paused
         self.pairing = pairing
+        self.ssl_context = ssl_context
+        self.allow_plain_http = allow_plain_http
         self.log = log
         super().__init__(server_address, MagicClipboardHandler)
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        if self.ssl_context is None:
+            super().process_request_thread(request, client_address)
+            return
+        # Perform protocol detection and TLS handshake per connection in the worker thread so a
+        # plain-HTTP probe or failed handshake only closes that client connection and never stops
+        # the server. In hybrid (auto) mode, verified Tailscale peers may still speak plain HTTP
+        # over the already-encrypted tailnet.
+        conn = request
+        use_tls = True
+        try:
+            request.settimeout(10.0)  # type: ignore[attr-defined]
+            if self.allow_plain_http is not None:
+                peek = request.recv(1, socket.MSG_PEEK)  # type: ignore[attr-defined]
+                if not peek:
+                    request.close()  # type: ignore[attr-defined]
+                    return
+                if peek[0] != 0x16:
+                    client_ip = (
+                        str(client_address[0])
+                        if isinstance(client_address, tuple) and client_address
+                        else ""
+                    )
+                    allowed = False
+                    try:
+                        allowed = bool(self.allow_plain_http(client_ip))
+                    except Exception:
+                        allowed = False
+                    if allowed:
+                        use_tls = False
+                    else:
+                        request.close()  # type: ignore[attr-defined]
+                        return
+            if use_tls:
+                conn = self.ssl_context.wrap_socket(request, server_side=True)
+            conn.settimeout(None)  # type: ignore[attr-defined]
+        except (ssl.SSLError, OSError, ValueError):
+            try:
+                request.close()  # type: ignore[attr-defined]
+            except OSError:
+                pass
+            return
+        try:
+            self.finish_request(conn, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
 
     def handle_error(self, request: object, client_address: object) -> None:
         exc = sys.exc_info()[1]
@@ -488,11 +543,16 @@ class MagicClipboardHandler(BaseHTTPRequestHandler):
         raw_code = str(obj.get("code") or "")
         peer_name = str(obj.get("name") or "").strip() or None
         peer_port = obj.get("port") if isinstance(obj.get("port"), int) else None
+        peer_tls = bool(obj.get("tls"))
+        raw_peer_fp = obj.get("fingerprint")
+        peer_fingerprint = raw_peer_fp if isinstance(raw_peer_fp, str) else None
         _ok, status, payload = self.server.pairing.claim(
             raw_code,
             client_ip=self.client_address[0],
             peer_name=peer_name,
             peer_port=peer_port,
+            peer_tls=peer_tls,
+            peer_fingerprint=peer_fingerprint,
         )
         self._send_json(status, payload)
 
