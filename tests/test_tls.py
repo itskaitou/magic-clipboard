@@ -902,6 +902,135 @@ class TLSReviewHardeningTests(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2.0)
 
+    def test_join_with_local_tls_refuses_plain_http_except_tailscale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            guest_dir = Path(tmp) / "guest"
+            guest_dir.mkdir()
+            update_config_json(guest_dir, {"tls": True})
+
+            # Discovered LAN peer advertising tls=False (e.g. spoofed UDP beacon) must be refused
+            # before any connection or pairing code is sent.
+            spoofed_beacon = DiscoveredLanPeer(
+                node_id="spoof-1",
+                name="spoof-host",
+                address="192.0.2.20",
+                port=8488,
+                os="linux",
+                pairing_active=True,
+                capabilities=["clip", "pair"],
+                last_seen=0.0,
+                tls=False,
+            )
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cli, "scan_lan_peers", return_value=[spoofed_beacon]), \
+                 mock.patch.object(cli, "_claim_pairing_once", side_effect=AssertionError("must not connect")):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(["--config-dir", str(guest_dir), "join", "123-456"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("tls is enabled", err.getvalue().lower())
+            self.assertFalse((guest_dir / "token").exists())
+
+            # Explicit plain-HTTP LAN host without fingerprint must also be refused when cfg.tls is on.
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cli, "_claim_pairing_once", side_effect=AssertionError("must not connect")):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main([
+                        "--config-dir", str(guest_dir),
+                        "join", "123-456",
+                        "--host", "http://192.0.2.20:8488",
+                    ])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("tls is enabled", err.getvalue().lower())
+            self.assertFalse((guest_dir / "token").exists())
+
+            # Plain HTTP over a Tailscale host remains allowed even when local LAN TLS is enabled.
+            seen_urls: list[str] = []
+
+            def fake_claim(target_url, req_body, *, expected_fingerprint=None):
+                seen_urls.append(target_url)
+                return 200, "{}", {"token": "ts-join-token", "device": "ts-host"}, None
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cli, "_claim_pairing_once", side_effect=fake_claim):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main([
+                        "--config-dir", str(guest_dir),
+                        "join", "123-456",
+                        "--host", "http://100.64.0.10:8488",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+            self.assertEqual(seen_urls, ["http://100.64.0.10:8488"])
+
+    def test_plain_mode_does_not_persist_guests_and_tls_mode_does_not_persist_cli_peers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Plain HTTP mode: paired guest stays in-memory only; config.json peers untouched
+            #    and CLI --peers values are never written to config.json.
+            plain_dir = Path(tmp) / "plain"
+            update_config_json(plain_dir, {"peers": ["http://192.0.2.10:8488"]})
+            captured_plain: dict = {}
+
+            class FakePairingPlain:
+                def __init__(self, **kwargs):
+                    captured_plain.update(kwargs)
+
+                def is_active(self):
+                    return False
+
+            _FakeHTTPServer.instances.clear()
+            with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer), \
+                 mock.patch.object(cli, "PairingManager", FakePairingPlain):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main([
+                        "--config-dir", str(plain_dir),
+                        "--port", "19340",
+                        "serve", "--mode", "lan",
+                        "--peers", "http://192.0.2.77:8488",
+                        "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue())
+            captured_plain["on_peer_joined"]("plain-guest", "192.0.2.44", 18500, False, None)
+            self.assertTrue(
+                any(p.base_url == "http://192.0.2.44:18500" for p in _FakeHTTPServer.instances[0].list_devices())
+            )
+            saved_plain = json.loads((plain_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_plain["peers"], ["http://192.0.2.10:8488"])
+
+            # 2. TLS mode: only the newly paired TLS guest is persisted into config.json,
+            #    not peers passed via CLI --peers.
+            tls_dir = Path(tmp) / "tls"
+            update_config_json(tls_dir, {"peers": ["https://192.0.2.10:8488"]})
+            captured_tls: dict = {}
+
+            class FakePairingTLS:
+                def __init__(self, **kwargs):
+                    captured_tls.update(kwargs)
+
+                def is_active(self):
+                    return False
+
+            _FakeHTTPServer.instances.clear()
+            with mock.patch.object(cli, "MagicClipboardHTTPServer", _FakeHTTPServer), \
+                 mock.patch.object(cli, "PairingManager", FakePairingTLS):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = cli.main([
+                        "--config-dir", str(tls_dir),
+                        "--port", "19341",
+                        "serve", "--tls", "--mode", "lan",
+                        "--peers", "https://192.0.2.77:8488",
+                        "--no-watch", "--backend", "memory", "--no-lan-discovery",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue())
+            captured_tls["on_peer_joined"]("tls-guest", "192.0.2.44", 18500, True, "f" * 64)
+            saved_tls = json.loads((tls_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_tls["peers"], ["https://192.0.2.10:8488", "https://192.0.2.44:18500"])
+            self.assertNotIn("https://192.0.2.77:8488", saved_tls["peers"])
+            self.assertEqual(load_peer_fingerprints(tls_dir)["https://192.0.2.44:18500"], "f" * 64)
+
 
 class _FakeHTTPServer:
     instances: list["_FakeHTTPServer"] = []
