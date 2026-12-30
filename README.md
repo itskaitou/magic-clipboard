@@ -59,6 +59,8 @@ On the other device (also running with `--tls` for two-way sync), run the join c
 magic-clipboard join 482-915 --host https://<LAN-IP>:8488 --fingerprint <sha256>
 ```
 
+If `serve` is already running on the second device, restart it after `join` so it loads the new token and peer pin; a running `serve` only reads them at startup. If it is not running yet, start it with `magic-clipboard serve --mode lan --tls` (or `--mode auto --tls`) after `join`.
+
 Each device generates a self-signed certificate and pins the other's SHA-256 `--fingerprint`. The `--tls` setting is saved in `config.json` (and ignored for `--mode tailscale`, which is already encrypted). Pass `--no-tls` to turn it back off.
 
 When TLS is on, clients using plain HTTP over Wi-Fi (including previously paired `http://` peers and scripts or Shortcuts that talk plain HTTP) stop working until they switch to HTTPS or you turn TLS off with `--no-tls`.

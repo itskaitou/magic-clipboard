@@ -964,6 +964,54 @@ class TLSReviewHardeningTests(unittest.TestCase):
             self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
             self.assertEqual(seen_urls, ["http://100.64.0.10:8488"])
 
+    def test_join_with_local_tls_refuses_discovered_tailscale_beacon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            guest_dir = Path(tmp) / "guest"
+            guest_dir.mkdir()
+            update_config_json(guest_dir, {"tls": True})
+
+            # A spoofed UDP beacon from a Tailscale range IP must not downgrade join to plain HTTP
+            # while our own TLS is on.
+            ts_beacon = DiscoveredLanPeer(
+                node_id="spoof-ts",
+                name="spoof-ts-host",
+                address="100.64.0.10",
+                port=8488,
+                os="linux",
+                pairing_active=True,
+                capabilities=["clip", "pair"],
+                last_seen=0.0,
+                tls=False,
+            )
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cli, "scan_lan_peers", return_value=[ts_beacon]), \
+                 mock.patch.object(cli, "_claim_pairing_once", side_effect=AssertionError("must not connect")):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(["--config-dir", str(guest_dir), "join", "123-456"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("tls is enabled", err.getvalue().lower())
+            self.assertFalse((guest_dir / "token").exists())
+
+            # Explicit --host to a Tailscale address still allows plain HTTP (Tailscale is encrypted).
+            seen_urls: list[str] = []
+
+            def fake_claim(target_url, req_body, *, expected_fingerprint=None):
+                seen_urls.append(target_url)
+                return 200, "{}", {"token": "ts-join-token", "device": "ts-host"}, None
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.object(cli, "_claim_pairing_once", side_effect=fake_claim):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main([
+                        "--config-dir", str(guest_dir),
+                        "join", "123-456",
+                        "--host", "http://100.64.0.10:8488",
+                    ])
+            self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+            self.assertEqual(seen_urls, ["http://100.64.0.10:8488"])
+
     def test_plain_mode_does_not_persist_guests_and_tls_mode_does_not_persist_cli_peers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Plain HTTP mode: paired guest stays in-memory only; config.json peers untouched

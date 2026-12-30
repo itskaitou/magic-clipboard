@@ -860,7 +860,9 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str], fingerprint: Option
         base_url = peer.base_url
         https_url = _https_url(base_url)
         saved_fp = pins.get(https_url)
-        require_local_tls = bool(cfg.tls and not is_tailscale_host(peer.address))
+        # UDP beacons are spoofable and real Tailscale peers are not found via LAN discovery,
+        # so require TLS for every discovered host whenever our own TLS is on.
+        require_local_tls = bool(cfg.tls)
         tls_expected = bool(provided_fp or peer.tls or saved_fp or require_local_tls)
         if tls_expected:
             expected_fp = provided_fp or saved_fp
@@ -968,8 +970,9 @@ def cmd_join(cfg: Config, *, code: str, host: Optional[str], fingerprint: Option
         print(
             "Warning: TLS is not enabled on this device, so the host will not push clips back "
             "over plain HTTP (sync will only work one way).\n"
-            "Turn on TLS first (e.g. `magic-clipboard serve --mode lan --tls` or `--mode auto --tls`) "
-            "and run `magic-clipboard join` again for two-way sync.",
+            "Turn on TLS first (e.g. `magic-clipboard serve --mode lan --tls` or `--mode auto --tls`), "
+            "run `magic-clipboard join` again for two-way sync, then restart `serve` so it reads the "
+            "new token and peers.",
             file=sys.stderr,
         )
     return 0
